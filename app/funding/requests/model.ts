@@ -522,12 +522,15 @@ export type WithdrawalFailureKind =
   | "payment-failed"
   | "rejected"
   | "timeout"
-  /** The PSM refused the redeem three times with room for it; the CASH is still on the key. */
+  /** The PSM refused the redeem three times with room for it, or had no room for it for as long
+   *  as the worker waits, or the pool chosen instead could not land its minimum; the CASH is
+   *  still on the key. */
   | "held"
   | "expired"
   | "unknown"
   | "deposit-rejected"
-  /** The price moved past what a sale promised its provider; the CASH is still on the key. */
+  /** The price moved past what the withdrawal is held to: what a sale promised its provider, or
+   *  the least a crypto withdrawal's destination may receive. The key's funds go home. */
   | "unfundable"
   /** Whether the provider was paid cannot be told from the chain; nothing more is sent. */
   | "unresolved"
@@ -596,6 +599,10 @@ export interface WithdrawalHandoffPayload {
   tier: ConversionRoute["tier"];
   external?: Stable;
   feeRate?: number;
+  /** A direct withdrawal only: the least the destination may receive, base units of the asset it
+   *  lands, from the figure the user confirmed. The worker refuses the withdrawal rather than
+   *  land less, and the funds go home. */
+  minLanding?: string;
   assetHubGenesis: string;
   peopleGenesis: string;
   peopleParaId: number;
@@ -699,7 +706,7 @@ export interface WithdrawJobView {
   fundsSeenAt: number | null;
   lastTickAt: number | null;
   /** Since when the PSM has had no room for the redeem; the worker waits, off its clock, and
-   *  the journey shows the ordinary status. Diagnostics only. */
+   *  the journey says so. */
   waitingSince?: number | null;
   /** PSM refusals of the redeem with room for it, towards the hold. */
   psmRefusals?: number;
@@ -720,18 +727,19 @@ export interface WithdrawJobView {
   }[];
   /** The provider's latest word on the sale, once the worker has paid it. */
   rail?: SwapStatusResult;
-  /** A fiat sale only: what the sale left on the key once the provider was paid, planck, and its
-   *  way home as CASH. */
+  /** What a fiat sale left on the key once the provider was paid, planck, and its way home as
+   *  CASH; or the whole key of a withdrawal that ended with its funds still on it. */
   residue?: WithdrawalResidue;
 }
 
-/** What a fiat sale left on its key: sent home as CASH through the funding engine, or kept on
+/** What a withdrawal left on its key: sent home as CASH through the funding engine, or kept on
  *  the key when too small to be worth the fees of the way back. */
 export interface WithdrawalResidue {
   /** Planck left on the key once the provider was paid; absent for a whole return. */
   amount?: string;
   returning: boolean;
-  /** The sale ended before the provider was paid, and everything the key held goes home. */
+  /** The withdrawal ended with its funds still on the key, a sale before its provider was paid or
+   *  a crypto withdrawal that could not land its minimum, and everything the key held goes home. */
   whole?: boolean;
   /** The CASH it came back as reached the purse. */
   returned?: boolean;
@@ -782,7 +790,7 @@ export interface WithdrawalRecord {
   failure?: WithdrawalFailure;
   /** A fiat sale only: the provider's order behind the rail. */
   sale?: MeldSale;
-  /** A fiat sale only: what it left on the key, once the worker reported it. */
+  /** What the withdrawal left on the key, once the worker reported it. */
   residue?: WithdrawalResidue;
   /** Base units of CASH the key was seen holding, once seen. */
   paidAmount?: string;
@@ -802,6 +810,9 @@ export interface WithdrawalRecord {
           /** What the destination received, as the worker reported it
            *  (`WithdrawJobView.received`). */
           received?: string;
+          /** Since when the worker has waited for the PSM's room
+           *  (`WithdrawJobView.waitingSince`). */
+          waitingSince?: number;
         }
       | { known: false; at: number };
     host?: { status: HostPaymentStatus; at: number };

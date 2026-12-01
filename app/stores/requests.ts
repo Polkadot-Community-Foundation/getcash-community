@@ -608,7 +608,8 @@ type WithdrawJob = {
   };
   leg?: { reading?: SwapStatusResult | null };
   txs?: WithdrawJobView["txs"];
-  /** A fiat sale's residue, once the provider was paid, or its whole key once it ended unpaid. */
+  /** A fiat sale's residue, once the provider was paid, or the whole key of a withdrawal that
+   *  ended with its funds still on it. */
   residue?: {
     amount?: unknown;
     returning?: unknown;
@@ -627,6 +628,7 @@ type WithdrawJob = {
   tier?: unknown;
   external?: unknown;
   feeRate?: unknown;
+  minLanding?: unknown;
   assetHubGenesis?: string;
   peopleGenesis?: string;
   peopleParaId?: number;
@@ -851,6 +853,7 @@ function withdrawHandoffOf(job: WithdrawJob): WithdrawalHandoffPayload | undefin
     landingHex: job.landingHex,
     rail,
     ...handoffSaleOf(sale),
+    ...(isBaseUnits(job.minLanding) ? { minLanding: job.minLanding } : {}),
     assetHubGenesis: job.assetHubGenesis,
     peopleGenesis: job.peopleGenesis,
     peopleParaId: job.peopleParaId,
@@ -2204,9 +2207,10 @@ export const useRequestsStore = defineStore("requests", () => {
 
   /** The user's switch of a withdrawal the PSM will not redeem to the pool: the worker's job sells
    *  the CASH on its Asset Hub account through the pool instead, for the same stable, and is
-   *  re-armed. The hand-off keeps its sale: the CASH left People under it, and the worker refuses
-   *  a changed tier. Only a `held` failure admits it. */
-  async function switchWithdrawalToPool(ref: RequestRef): Promise<boolean> {
+   *  re-armed. The hand-off is kept as it is: the CASH left People under its sale, and the worker
+   *  refuses a changed tier. The worker alone holds the pool to `minLanding`, the least of the
+   *  figure the user was shown for the switch. Only a `held` failure admits it. */
+  async function switchWithdrawalToPool(ref: RequestRef, minLanding: bigint): Promise<boolean> {
     const record = get(ref);
     if (
       record === undefined ||
@@ -2218,7 +2222,7 @@ export const useRequestsStore = defineStore("requests", () => {
     }
     if (isHosted()) {
       const told = await tellWithdrawWorker(ref, "pool switch", (live, worker, sessionId) =>
-        live.switchWithdrawToPool(worker, sessionId),
+        live.switchWithdrawToPool(worker, sessionId, minLanding),
       );
       if (!told) return false;
     }

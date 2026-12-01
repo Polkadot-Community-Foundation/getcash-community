@@ -232,6 +232,7 @@ function workerWitness(job: WithdrawJobView, at: number): Witnesses["worker"] {
     ...(job.lastError === undefined ? {} : { lastError: job.lastError }),
     ...(job.txs === undefined ? {} : { txs: job.txs }),
     ...(job.received == null ? {} : { received: job.received }),
+    ...(job.waitingSince == null ? {} : { waitingSince: job.waitingSince }),
   };
 }
 
@@ -289,8 +290,10 @@ function applyWorker(
           recoverable: true,
         });
       case "held":
-        // The PSM refused the redeem three times for a reason waiting cannot clear. The CASH is
-        // still on the key; a retry re-arms the worker's count.
+        // The PSM refused the redeem three times for a reason waiting cannot clear, or had no
+        // room for it for as long as the worker waits, or the pool chosen instead could not land
+        // its minimum. The CASH is still on the key; a retry re-arms the worker's count and its
+        // wait.
         if (rank < 1) return next;
         return failed(next, at, {
           kind: "held",
@@ -311,13 +314,15 @@ function applyWorker(
           recoverable: false,
         });
       case "unfundable":
-        // The price moved past what the sale promised its provider before anything left People.
-        // The worker sends the CASH home.
+        // The price moved past what the withdrawal is held to, what a sale promised its provider
+        // or the least a crypto withdrawal may land: before its funds left the key, or under its
+        // sale on Asset Hub, which left them on the key there. The worker sends them home, so
+        // there is nothing to try again.
         if (rank < 1) return next;
         return failed(next, at, {
           kind: "unfundable",
           step: "convert",
-          message: job.lastError ?? "the sale can no longer pay what it promised the provider",
+          message: job.lastError ?? "the withdrawal can no longer land what it is held to",
           recoverable: false,
         });
       case "unresolved":
@@ -614,14 +619,11 @@ function applyUser(record: WithdrawalRecord, observation: UserObservation): With
       const worker = record.witnesses.worker;
       const step: SendingStep =
         worker?.known && isSendingStep(worker.phase) ? worker.phase : "swap";
-      if (worker?.known !== true) return { ...rest, status: { kind: "converting", at, step } };
+      const retried: WithdrawalRecord = { ...rest, status: { kind: "converting", at, step } };
+      if (worker?.known !== true) return retried;
       // The failed attempt's ending is over with the retry; the transactions it filed still stand.
       const { failure: _failure, lastError: _lastError, ...kept } = worker;
-      return {
-        ...rest,
-        status: { kind: "converting", at, step },
-        witnesses: { ...rest.witnesses, worker: kept },
-      };
+      return { ...retried, witnesses: { ...rest.witnesses, worker: kept } };
     }
     case "sale-unfundable":
       // Only before the purse was asked: after that the worker's own floor decides.
