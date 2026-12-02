@@ -153,8 +153,8 @@ export interface ActiveFlowRecord {
   meldSubmittedAt?: number;
   /** Timestamp of the claim. A settled record is kept as history; nothing drives or resumes it. */
   settledAt?: number;
-  /** Amount claimed, in base units. The claim sweeps the whole burner, so this can exceed the
-   *  typed amount. */
+  /** Amount claimed, in base units. More than the target can land on the burner and be claimed,
+   *  so this can exceed the typed amount. */
   claimed?: string;
   /** Meld fiat requests only: the adapter's funding-request id, used to resume the status poll
    *  after a reload. */
@@ -2039,7 +2039,7 @@ export const useSessionStore = defineStore("session", () => {
             probeAddress: record.deposit!.address,
             route,
             deposit: BigInt(record.depositMismatch!.amount),
-            slippagePct: funding.DIRECT_SLIPPAGE_PCT,
+            slippagePct: funding.directSlippagePct(route),
           });
         } catch (e) {
           // A deposit the pool cannot price is an answer, as one below its fees is.
@@ -2085,6 +2085,7 @@ export const useSessionStore = defineStore("session", () => {
       quotedDeposit: _q,
       tier: _t,
       keepAliveNative: _k,
+      askRoundingNative: _r,
       ...rest
     } = handoff;
     return {
