@@ -23,6 +23,13 @@ inputs:
       require-secrets): without a key the build shows the crypto withdrawal
       destinations as not available and opens no channel.
     default: ""
+  chainflip-channels:
+    description: >
+      Whether the build opens Chainflip deposit channels: "true" needs
+      chainflip-broker-api-key, as above. "false" builds without one, with the crypto
+      withdrawal destinations shown as not available, and fails if a key is given, so a
+      build that must not carry it cannot inline it by mistake.
+    default: "true"
   meld-base-url:
     description: >
       VITE_MELD_BASE_URL, the adapter origin the Meld card and bank rail talks to,
@@ -143,6 +150,7 @@ runs:
         VITE_TOP_UP_MAXIMUM: ${{ inputs.top-up-maximum }}
         VITE_SENTRY_DSN: ${{ inputs.sentry-dsn }}
         REQUIRE_SECRETS: ${{ inputs.require-secrets }}
+        CHAINFLIP_CHANNELS: ${{ inputs.chainflip-channels }}
       run: |
         case "$VITE_ADAPTER_AUTH" in
           dev | personhood) ;;
@@ -165,7 +173,20 @@ runs:
           fi
           echo "::warning::VITE_MELD_PRODUCT_ID is empty (secrets unavailable for this build). Building with the fallback product id; this artifact must not be deployed."
         fi
-        if [ -z "$VITE_CHAINFLIP_BROKER_API_KEY" ]; then
+        case "$CHAINFLIP_CHANNELS" in
+          true | false) ;;
+          *)
+            echo "::error::chainflip-channels must be true or false, not \"$CHAINFLIP_CHANNELS\"."
+            exit 1
+            ;;
+        esac
+        if [ "$CHAINFLIP_CHANNELS" = "false" ]; then
+          if [ -n "$VITE_CHAINFLIP_BROKER_API_KEY" ]; then
+            echo "::error::chainflip-channels is false, but a Chainflip broker key was given. A build without Chainflip channels must not carry one."
+            exit 1
+          fi
+          echo "Building without Chainflip channels: the crypto withdrawal destinations show as not available."
+        elif [ -z "$VITE_CHAINFLIP_BROKER_API_KEY" ]; then
           if [ "$REQUIRE_SECRETS" = "true" ]; then
             echo "::error::VITE_CHAINFLIP_BROKER_API_KEY is empty. Set the repo secret VITE_CHAINFLIP_BROKER_API_KEY to the Broker-as-a-Service API key; a deployable build must be able to open Chainflip channels."
             exit 1
