@@ -64,6 +64,17 @@ inputs:
       Empty is valid and is the opt-out: the build then carries no Sentry code and makes no
       request to Sentry, which a later step checks.
     default: ""
+  dependency-cache:
+    description: >
+      Whether to restore and save the pnpm store through the Actions cache. A run can restore
+      caches that other runs saved, including the default branch's, so a build that is
+      published should pass "false" and install every package from the registry.
+    default: "true"
+  node-version:
+    description: >
+      The Node.js version to build with. A build that is published should pass an exact
+      version, so that a rebuild of its commit uses the same toolchain.
+    default: "22"
   require-secrets:
     description: >
       Whether an empty meld-base-url, meld-product-id or chainflip-broker-api-key is a
@@ -81,13 +92,13 @@ runs:
     # Before setup-node: `cache: pnpm` needs pnpm on PATH. The version comes from the
     # packageManager field in package.json.
     - name: Setup pnpm
-      uses: pnpm/action-setup@v6
+      uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
     - name: Setup Node.js
-      uses: actions/setup-node@v6
+      uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
       with:
-        node-version: "22"
-        cache: pnpm
+        node-version: ${{ inputs.node-version }}
+        cache: ${{ inputs.dependency-cache == 'true' && 'pnpm' || '' }}
 
     - name: Install dependencies
       shell: bash
