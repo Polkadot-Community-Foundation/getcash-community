@@ -182,16 +182,29 @@ describe("findTrap", () => {
     ).toBeNull();
   });
 
-  it("looks no further than half of TRAP_SCAN_MAX each way, whatever span it is given", async () => {
-    const half = TRAP_SCAN_MAX / 2n;
-    const far = await trapKey(CLAIMER_HEX, AMOUNT - half - 1n);
-    const { api } = peopleApi({ [far]: 1 });
-    expect(await findTrap(api, CLAIMER_HEX, AMOUNT, TRAP_SCAN_MAX * 10n, NEED)).toBeNull();
-    const edge = await trapKey(CLAIMER_HEX, AMOUNT - half);
-    expect(
-      await findTrap(peopleApi({ [edge]: 1 }).api, CLAIMER_HEX, AMOUNT, TRAP_SCAN_MAX * 10n, NEED),
-    ).toEqual({ amount: AMOUNT - half, key: edge });
-  });
+  // Both scans run the whole bound, TRAP_SCAN_MAX + 1 keys each, so this test is pure CPU work
+  // whose time grows with the load on the machine: well under the default 5 s alone, past it when
+  // the rest of the suite shares the cores.
+  it(
+    "looks no further than half of TRAP_SCAN_MAX each way, whatever span it is given",
+    { timeout: 30_000 },
+    async () => {
+      const half = TRAP_SCAN_MAX / 2n;
+      const far = await trapKey(CLAIMER_HEX, AMOUNT - half - 1n);
+      const { api } = peopleApi({ [far]: 1 });
+      expect(await findTrap(api, CLAIMER_HEX, AMOUNT, TRAP_SCAN_MAX * 10n, NEED)).toBeNull();
+      const edge = await trapKey(CLAIMER_HEX, AMOUNT - half);
+      expect(
+        await findTrap(
+          peopleApi({ [edge]: 1 }).api,
+          CLAIMER_HEX,
+          AMOUNT,
+          TRAP_SCAN_MAX * 10n,
+          NEED,
+        ),
+      ).toEqual({ amount: AMOUNT - half, key: edge });
+    },
+  );
 
   it("ignores a trap already claimed, whose count is zero", async () => {
     const key = await trapKey(CLAIMER_HEX, AMOUNT);
