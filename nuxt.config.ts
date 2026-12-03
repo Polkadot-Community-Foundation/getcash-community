@@ -55,18 +55,60 @@ function buildVersion(): string {
   }
 }
 
+// Nuxt stamps the payload of every prerendered page with the time it was rendered, so two builds
+// of the same sources would differ in their HTML. The client reads the stamp only as a flag (a
+// prerendered page, so its payload may be cached), so a constant non-zero value serves as well.
+const PRERENDERED_AT = 1;
+
+// Any script element carrying a Nuxt payload; a page must have exactly one.
+const NUXT_DATA_RE = /(<script\b[^>]*\bdata-nuxt-data=[^>]*>)([\s\S]*?)(<\/script>)/g;
+
+/** The page with its payload's `prerenderedAt` set to `at`. Throws rather than guess at a payload it cannot rewrite byte for byte. */
+function pinPrerenderedAt(html: string, at: number): string {
+  const fail = (why: string): never => {
+    throw new Error(`cannot pin prerenderedAt (${why}); the build would not be reproducible`);
+  };
+  const matches = [...html.matchAll(NUXT_DATA_RE)];
+  if (matches.length !== 1) fail(`the page has ${matches.length} Nuxt payloads, not one`);
+  const [whole, open, json, close] = matches[0]!;
+  const start = matches[0]!.index!;
+  const payload: unknown = JSON.parse(json!);
+  const root = Array.isArray(payload) ? payload[0] : null;
+  const index =
+    root && typeof root === "object" ? (root as Record<string, unknown>).prerenderedAt : undefined;
+  if (typeof index !== "number" || typeof (payload as unknown[])[index] !== "number") {
+    fail("the payload has no prerenderedAt");
+  }
+  // The payload is devalue's flat array; a plain re-serialisation must give back the same text,
+  // or devalue escaped something JSON.stringify would not.
+  if (JSON.stringify(payload) !== json) fail("the payload does not re-serialise to the same text");
+  (payload as unknown[])[index as number] = at;
+  return `${html.slice(0, start)}${open}${JSON.stringify(payload)}${close}${html.slice(start + whole.length)}`;
+}
+
+// Outside a git checkout every build would share the "dev" id, and its bytes could no longer be
+// traced to the sources; CI always builds from a checkout, so there that is an error.
+const BUILD_VERSION = buildVersion();
+if (BUILD_VERSION === "dev" && process.env.CI) {
+  throw new Error("cannot hash the tracked sources with git; a CI build needs a git checkout");
+}
+
 // Telemetry is a build's opt-in. The DSN is a literal in the bundle, so without one the telemetry
 // doorway's import of the Sentry core is dead code and the build has no Sentry at all.
 const sentryDsn = process.env.VITE_SENTRY_DSN?.trim() || null;
 const telemetryDefines = {
   __SENTRY_DSN__: JSON.stringify(sentryDsn),
-  __APP_VERSION__: JSON.stringify(buildVersion()),
+  __APP_VERSION__: JSON.stringify(BUILD_VERSION),
 };
 console.info(`[config] telemetry: ${sentryDsn ? "on" : "off, no Sentry in the bundle"}`);
 
 export default defineNuxtConfig({
   // Static SPA; there is no server.
   ssr: false,
+  // The same commit builds the same bytes, so a published CID can be rebuilt and checked. Nuxt's
+  // default build id is random, and its app manifest carries the build's wall-clock time.
+  buildId: BUILD_VERSION,
+  experimental: { appManifest: false },
   compatibilityDate: "2026-08-01",
   app: {
     head: {
@@ -121,5 +163,21 @@ export default defineNuxtConfig({
     ],
     build: { target: "es2022" },
     define: telemetryDefines,
+  },
+  nitro: {
+    hooks: {
+      "prerender:generate"(route) {
+        if (route.fileName?.endsWith(".html")) {
+          if (typeof route.contents !== "string") {
+            throw new Error(`prerendered ${route.fileName} has no text to pin prerenderedAt in`);
+          }
+          route.contents = pinPrerenderedAt(route.contents, PRERENDERED_AT);
+        } else if (route.contents != null && String(route.contents).includes("prerenderedAt")) {
+          throw new Error(
+            `prerendered ${route.fileName ?? route.route} carries prerenderedAt, which only HTML pages have pinned`,
+          );
+        }
+      },
+    },
   },
 });
