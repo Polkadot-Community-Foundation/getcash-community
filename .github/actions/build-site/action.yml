@@ -6,7 +6,10 @@ description: Install deps, run typecheck + unit tests, build the static site, up
 
 inputs:
   artifact-name:
-    description: Name to upload the built site under; the deploy workflow downloads it by this name.
+    description: >
+      Name to upload the built site under; the deploy workflow downloads it by this name.
+      Empty uploads nothing, for a build that must not become a GitHub Actions artifact:
+      any signed-in GitHub user can download the artifacts of a public repository.
     default: site
   faucet-seed:
     description: >
@@ -185,6 +188,7 @@ runs:
 
     # upload-artifact@v5 pairs with the download-artifact@v8 in the deploy-site action.
     - name: Upload build artifact
+      if: inputs.artifact-name != ''
       uses: actions/upload-artifact@v5
       with:
         name: ${{ inputs.artifact-name }}
