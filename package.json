@@ -22,7 +22,7 @@
     "build:worker": "esbuild worker/src/index.js --bundle --format=esm --platform=browser --outfile=worker/index.js --log-level=warning && mkdir -p public/worker && cp worker/index.js public/worker/index.js"
   },
   "dependencies": {
-    "@chainflip/sdk": "^2.1.1",
+    "@chainflip/sdk": "2.3.1",
     "@getsome/chainflip": "workspace:*",
     "@getsome/core": "workspace:*",
     "@getsome/ephemeral": "workspace:*",
@@ -69,6 +69,9 @@
   "pnpm": {
     "overrides": {
       "@polkadot-api/json-rpc-provider": "0.2.0"
-    }
+    },
+    "onlyBuiltDependencies": [
+      "esbuild"
+    ]
   }
 }
