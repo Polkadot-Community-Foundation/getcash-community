@@ -2,13 +2,11 @@
 // that move it, and the constants the store and the reducer share.
 
 import type {
-  ChainflipProgressFacts,
   FailureKind,
   FailureStep,
   MeldAssetId,
   PaymentPhase,
   PaymentState,
-  RefundProgress,
   SwapProgress,
   SwapStatusResult,
 } from "@getsome/core";
@@ -20,7 +18,6 @@ import {
   type RecoveryToken,
   type Stable,
 } from "@getsome/funding";
-import type { LaneId } from "@getsome/offramp";
 import type { WithdrawStep } from "@getsome/withdraw";
 import type { RequestRef } from "../../utils/request-index";
 import { CRYPTO_SOURCE_ID, isDirectSourceId, isMeldSourceId, meldMethodFor } from "../source-ids";
@@ -84,6 +81,9 @@ export const DEPOSIT_EXPIRED_REASON = "Channel expired";
  *  the request's own address and a retry re-runs the mint. */
 export const FUNDING_HELD_REASON =
   "CASH can't be minted right now. Your funds are safe at this request's deposit address; try again later.";
+/** A direct deposit's wait on the pool's price stopped, by the buyer or with the deposit window: the
+ *  deposit stays on the request's own address and a retry goes on waiting. */
+export const FUNDING_PAUSED_REASON = "This top-up is paused.";
 /** Window for the purse's payment to reach a withdrawal's key before the request expires. */
 export const PAYMENT_WINDOW_MS = 1_800_000;
 /** How long a fiat sale waits for its purse to be asked, through the seller's KYC and after the
@@ -144,7 +144,7 @@ export type RequestStatus =
   | { kind: "cancelled"; at: number };
 
 export interface RailState {
-  provider: "chainflip" | "meld" | "manual";
+  provider: "meld" | "manual";
   status: SwapProgress | "failed";
   stage: "waiting" | "received" | "processing" | "delivered" | "failed";
   delayed?: boolean;
@@ -159,8 +159,6 @@ export interface RequestFailure {
   step: FailureStep;
   message: string;
   recoverable: boolean;
-  refunded?: boolean;
-  refund?: RefundProgress;
   /** The rail's own code for the ending, when it named one. */
   code?: string;
 }
@@ -175,9 +173,9 @@ export interface DepositMismatchState {
   at: number;
 }
 
-/** What a request becomes when the buyer continues with a mismatched deposit: the CASH that
- *  arrived converts to, the token and amount that arrived as its new deposit, and the route and
- *  hand-off that convert it. */
+/** What a request becomes when the buyer continues with the deposit on its account, a
+ *  mismatched one or one the price no longer covers: the CASH it converts to, the token and
+ *  amount on the account as its new deposit, and the route and hand-off that convert it. */
 export interface AcceptedDepositTerms {
   amountHuman: string;
   asset: string;
@@ -210,6 +208,15 @@ export interface WorkerHandoffPayload {
    *  worker's gate does not count it, so the page takes it back out of the ask to find that gate.
    *  Absent when nothing was added, as on a payload from before it was recorded. */
   keepAliveNative?: string;
+  /** Native pool tier only: what rounding the ask up to its second decimal added to it. The
+   *  worker's gate does not count it either, so the page takes it back out with
+   *  `keepAliveNative`. Absent when nothing was added, as on a payload from before it was
+   *  recorded. */
+  askRoundingNative?: string;
+  /** A direct deposit only: the worker claims exactly `settleAmount` when the CASH that lands is
+   *  less than two cents over it, and every whole cent otherwise. Absent on any other top-up and
+   *  on a payload from before it was recorded, whose claims take every whole cent. */
+  exactClaim?: true;
   /** The conversion tier decided at quote time and frozen here; the worker consumes it and never
    *  re-decides. A payload from before tiers were recorded is a pool one. */
   tier: ConversionRoute["tier"];
@@ -234,17 +241,6 @@ export type ObservedFact =
   | "final-on-burner"
   | "cash-on-people"
   | "host-claiming";
-
-/** Chainflip's progress as the record keeps it: no count or time moves back, and a fact a later
- *  read leaves out stays. Chainflip's clock is a witness, not a fact. */
-export interface ChainflipFacts extends Omit<ChainflipProgressFacts, "lastStatechainUpdateAt"> {
-  /** When Chainflip scheduled the egress to Asset Hub. */
-  egressScheduledAt?: number;
-  /** When the current confirmation count was first observed. */
-  confirmationsAt?: number;
-  /** When the current count of executed chunks was first observed. */
-  chunksAt?: number;
-}
 
 /** The deposit in a best block on Asset Hub, as the worker follows it until it is final. */
 export interface DepositInBlock {
@@ -333,6 +329,9 @@ export interface WorkerJobView {
   /** The PSM's refusals of the mint so far, when there were any; the third holds the job. */
   psmRefusals?: number;
   depositSeen?: DepositInBlock;
+  /** Since when the worker has found money on the deposit's account short of the pool's price,
+   *  while it waits on it. */
+  priceWaitSince?: number;
   /** When the conversion first passed its dry run, and its transaction once converted. */
   conversion?: { preparedAt: number; converted?: ConvertedTx };
   /** The trap the program left on People and the claim's progress, once the worker found one. */
@@ -397,7 +396,6 @@ export interface TopUpRecord {
   claimed?: string;
   cancelledAt?: number;
   failureReason?: string;
-  refunded?: boolean;
   tradeN?: number;
   sourceId?: string;
   // Additive fields.
@@ -415,7 +413,6 @@ export interface TopUpRecord {
    *  hand-off never persisted is still recovered on it rather than re-decided. A record from
    *  before tiers were recorded has none and is a pool one. */
   conversion?: ConversionRoute;
-  refundAddress?: string;
   /** Direct deposits only: what landed on the request's account when it is not what was asked,
    *  less of the picked token or some of another. The request stays on its deposit while this is
    *  set, and the buyer chooses to continue with what arrived or to take it back. */
@@ -425,8 +422,6 @@ export interface TopUpRecord {
   creditedAt?: number;
   /** When the record first observed each fact the timeline measures time from. */
   observedAt?: Partial<Record<ObservedFact, number>>;
-  /** A Chainflip swap's progress, from core's status reads. */
-  chainflip?: ChainflipFacts;
   /** The worker's facts past the deposit, each kept from its first report but for what a fork
    *  takes back: the deposit's block and the conversion. Only `finalized` and `best` of the
    *  deposit move on. The timeline reads only that the deposit's block is there; its numbers are
@@ -436,14 +431,22 @@ export interface TopUpRecord {
    *  never reports gone: it left, as the worker's `depositLeftAt` says of one it counted. Cleared
    *  once money is read on the account again. */
   depositDroppedAt?: number;
+  /** Direct deposits only: when a retry read the account empty in every direct token with nothing
+   *  sent on. A sighting the worker's job kept from before is not money on the account. */
+  depositTakenBackAt?: number;
   conversionPreparedAt?: number;
   converted?: ConvertedTx;
   claimRegisteredAt?: number;
+  /** What the worker registered the latest claim attempt for, base units, known before the host's
+   *  word on it. A later attempt, or the claim sized again, replaces it. */
+  claimAmount?: string;
   /** Kept from the trap on: the worker's facts about it, and the fee's payment. */
   recovery?: TopUpRecovery;
   status: RequestStatus;
   rail: RailState;
   failure?: RequestFailure;
+  /** How many times the buyer tried again after a failure. */
+  retries?: number;
   witnesses: {
     core?: { phase: PaymentPhase; at: number };
     /** The host's word on the recovery fee's payment. */
@@ -461,6 +464,8 @@ export interface TopUpRecord {
           fundsSeenAt: number | null;
           /** When the deposit left the best chain, while the latest read has it away. */
           depositLeftAt?: number;
+          /** The job's `priceWaitSince`, while the latest read has it waiting on the price. */
+          priceWaitSince?: number;
           lastTickAt: number | null;
           /** The job's `workedMs` and its claim's, as the latest read gave them. */
           workedMs?: number;
@@ -471,8 +476,6 @@ export interface TopUpRecord {
         }
       | { known: false; at: number };
     provider?: { status: string; at: number };
-    /** Chainflip's own clock at its latest status read. */
-    chainflip?: { lastStatechainUpdateAt: number };
     chain?: {
       best?: { burnerNative: string; block?: number; at: number };
       finalized?: { burnerNative: string; block?: number; at: number };
@@ -539,24 +542,20 @@ export type WithdrawalStatus =
 
 /** The leg a withdrawal left when it failed; `withdrawalRankOf` reads the rank back from it. */
 export type WithdrawalFailureStep = "payment" | "convert" | "send";
-/** The last four are the provider's endings on the rail leg, as the deposit side names them. */
+/** `deposit-rejected` is the provider's ending on the rail leg, as the deposit side names it. */
 export type WithdrawalFailureKind =
   | "payment-failed"
   | "rejected"
   | "timeout"
-  /** The PSM refused the redeem three times with room for it; the CASH is still on the key. */
+  /** The PSM refused the redeem three times with room for it, or had no room for it for as long
+   *  as the worker waits, or the pool chosen instead could not land its minimum; the CASH is
+   *  still on the key. */
   | "held"
   | "expired"
   | "unknown"
   | "deposit-rejected"
-  | "egress-failed"
-  | "fallback-egress"
-  | "refunded"
-  /** The provider closed the channel before the key paid it; nothing moved. */
-  | "channel-expired"
-  /** The provider's record of the channel did not match the withdrawal; nothing moved. */
-  | "channel-mismatch"
-  /** The price moved past what a sale promised its provider; the CASH is still on the key. */
+  /** The price moved past what the withdrawal is held to: what a sale promised its provider, or
+   *  the least a crypto withdrawal's destination may receive. The key's funds go home. */
   | "unfundable"
   /** Whether the provider was paid cannot be told from the chain; nothing more is sent. */
   | "unresolved"
@@ -625,6 +624,10 @@ export interface WithdrawalHandoffPayload {
   tier: ConversionRoute["tier"];
   external?: Stable;
   feeRate?: number;
+  /** A direct withdrawal only: the least the destination may receive, base units of the asset it
+   *  lands, from the figure the user confirmed. The worker refuses the withdrawal rather than
+   *  land less, and the funds go home. */
+  minLanding?: string;
   assetHubGenesis: string;
   peopleGenesis: string;
   peopleParaId: number;
@@ -639,10 +642,6 @@ export interface WithdrawalHandoffPayload {
   /** A fiat sale only: the adapter the worker reads the sale from, or `offline` for a build that
    *  ran the stand-in sale and has no adapter. */
   meld?: { baseUrl?: string; productId?: string; auth?: "dev" | "personhood"; offline?: boolean };
-  /** A fiat sale through an offramp lane only: the Chainflip channel the key pays, swapping its
-   *  USDT for the lane's asset and paying it to the provider's deposit address (`channel`). Opened
-   *  by the page once that address is known. */
-  swap?: WithdrawalChannel;
 }
 
 /** The sale's fields as the hand-off carries them, spread from the route decided at quote time. */
@@ -669,10 +668,8 @@ export interface WithdrawalChannel {
   /** What the quote said would land, in the destination asset's base units: a fiat sale's in
    *  cents of its fiat. */
   expectedEgress: string;
-  /** The exact planck the key pays, for a provider that holds it to its quote. Absent: the key
-   *  pays everything it holds. */
+  /** The exact base units the key pays, which the provider holds it to. */
   amount?: string;
-  minPrice?: number;
 }
 
 /**
@@ -689,11 +686,9 @@ export interface MeldSale {
   paymentMethodType: string;
   /** Where the seller does KYC and names the payout account. */
   widgetUrl: string;
-  /** The exact amount the provider is paid, base units of the sold asset: PAS, USDT for a direct
-   *  sale of it, or the lane's asset for a sale through an offramp lane. */
+  /** The exact amount the provider is paid, base units of the sold asset: PAS, or USDT for a
+   *  sale of it. */
   cryptoAmount: string;
-  /** A sale through an offramp lane: the asset the provider buys, delivered by Chainflip. */
-  lane?: LaneId;
   /** A direct sale under a code other than Meld's code for DOT: its code for the USDT the PSM
    *  redeemed, which the key pays and `cryptoAmount` is in. The code as the adapter named the asset
    *  when the sale opened, kept for the wire; what the sale sells is `asset`. */
@@ -736,7 +731,7 @@ export interface WithdrawJobView {
   fundsSeenAt: number | null;
   lastTickAt: number | null;
   /** Since when the PSM has had no room for the redeem; the worker waits, off its clock, and
-   *  the journey shows the ordinary status. Diagnostics only. */
+   *  the journey says so. */
   waitingSince?: number | null;
   /** PSM refusals of the redeem with room for it, towards the hold. */
   psmRefusals?: number;
@@ -749,26 +744,27 @@ export interface WithdrawJobView {
    *  seen: what a direct withdrawal's user got. Null until then. */
   received?: string | null;
   txs?: {
-    call: "swap" | "withdraw" | "redeem" | "pool-exit" | "sweep" | "pay";
+    call: "swap" | "withdraw" | "redeem" | "pool-exit" | "pay";
     txHash: string;
     block?: number;
     /** The chain took it: false for one included and refused. */
     ok: boolean;
   }[];
-  /** The provider's latest word on the swap, once the worker has paid it. */
+  /** The provider's latest word on the sale, once the worker has paid it. */
   rail?: SwapStatusResult;
-  /** A fiat sale only: what the sale left on the key once the provider was paid, planck, and its
-   *  way home as CASH. */
+  /** What a fiat sale left on the key once the provider was paid, planck, and its way home as
+   *  CASH; or the whole key of a withdrawal that ended with its funds still on it. */
   residue?: WithdrawalResidue;
 }
 
-/** What a fiat sale left on its key: sent home as CASH through the funding engine, or kept on
+/** What a withdrawal left on its key: sent home as CASH through the funding engine, or kept on
  *  the key when too small to be worth the fees of the way back. */
 export interface WithdrawalResidue {
   /** Planck left on the key once the provider was paid; absent for a whole return. */
   amount?: string;
   returning: boolean;
-  /** The sale ended before the provider was paid, and everything the key held goes home. */
+  /** The withdrawal ended with its funds still on the key, a sale before its provider was paid or
+   *  a crypto withdrawal that could not land its minimum, and everything the key held goes home. */
   whole?: boolean;
   /** The CASH it came back as reached the purse. */
   returned?: boolean;
@@ -776,10 +772,10 @@ export interface WithdrawalResidue {
   stuck?: boolean;
 }
 
-/** `direct` for a destination on Asset Hub, which the funds reach with the XCM itself; the rest
- *  carry the PAS on from the key's own Asset Hub account. */
-export type WithdrawalRailProvider = "direct" | "chainflip" | "meld";
-export const WITHDRAWAL_RAILS: readonly WithdrawalRailProvider[] = ["direct", "chainflip", "meld"];
+/** `direct` for a destination on Asset Hub, which the funds reach with the XCM itself; `meld` for
+ *  a sale, which carries what landed on from the key's own Asset Hub account. */
+export type WithdrawalRailProvider = "direct" | "meld";
+export const WITHDRAWAL_RAILS: readonly WithdrawalRailProvider[] = ["direct", "meld"];
 export const isWithdrawalRail = (value: unknown): value is WithdrawalRailProvider =>
   (WITHDRAWAL_RAILS as readonly unknown[]).includes(value);
 
@@ -819,7 +815,7 @@ export interface WithdrawalRecord {
   failure?: WithdrawalFailure;
   /** A fiat sale only: the provider's order behind the rail. */
   sale?: MeldSale;
-  /** A fiat sale only: what it left on the key, once the worker reported it. */
+  /** What the withdrawal left on the key, once the worker reported it. */
   residue?: WithdrawalResidue;
   /** Base units of CASH the key was seen holding, once seen. */
   paidAmount?: string;
@@ -839,6 +835,9 @@ export interface WithdrawalRecord {
           /** What the destination received, as the worker reported it
            *  (`WithdrawJobView.received`). */
           received?: string;
+          /** Since when the worker has waited for the PSM's room
+           *  (`WithdrawJobView.waitingSince`). */
+          waitingSince?: number;
         }
       | { known: false; at: number };
     host?: { status: HostPaymentStatus; at: number };
@@ -866,7 +865,7 @@ export type Observation =
   | {
       source: "provider";
       at: number;
-      provider: "meld" | "chainflip";
+      provider: "meld";
       result: SwapStatusResult;
       delayed?: boolean;
     }
@@ -894,6 +893,9 @@ export type Observation =
   /** The buyer took the mismatch sheet's offer: the request now asks for what arrived and pays
    *  out what that converts to. */
   | { source: "user"; at: number; event: "deposit-accepted"; terms: AcceptedDepositTerms }
+  /** A retry found the account of a direct deposit that failed in its conversion empty, with
+   *  nothing sent on: the buyer moved the deposit out, and the top-up ends as expired. */
+  | { source: "user"; at: number; event: "deposit-taken-back" }
   // Withdrawal observations. The worker's withdrawal job, the key's CASH on People, the host's
   // word on the payment, and the surface's own prompt, stamped with its id before it goes out.
   | { source: "worker"; at: number; withdrawJob: WithdrawJobView | null }
@@ -929,11 +931,7 @@ export type Observation =
   | { source: "user"; at: number; event: "recovery-token-picked"; token: RecoveryToken }
   /** The pool can no longer fund what a sale promised its provider, checked before the purse was
    *  asked; the sale ends with nothing taken. */
-  | { source: "user"; at: number; event: "sale-unfundable" }
-  /** The page opened a fresh provider channel for a retry; the hand-off carries it next. */
-  | { source: "user"; at: number; event: "channel-opened"; channel: WithdrawalChannel }
-  /** The page opened a lane sale's Chainflip channel to the provider's deposit address. */
-  | { source: "user"; at: number; event: "swap-opened"; channel: WithdrawalChannel };
+  | { source: "user"; at: number; event: "sale-unfundable" };
 
 /** The source a request runs under: a bare legacy ref means the crypto rail's. */
 export const effectiveSourceId = (ref: RequestRef): string => ref.sourceId ?? CRYPTO_SOURCE_ID;
@@ -952,8 +950,8 @@ export const isDirectDeposit = (record: Pick<TopUpRecord, "ref">): boolean =>
 /**
  * The balance at which a direct deposit counts as arrived: the figure the worker converts at, not
  * the ask. The fixed-rate tiers and the stable pool carry it on the hand-off. The native pool's
- * gate is the live quote plus the fee native, so it is the ask with its headroom and what it
- * carries for a burner the chain keeps open taken back out.
+ * gate is the live quote plus the fee native, so it is the ask with its headroom, what it
+ * carries for a burner the chain keeps open and what rounding it up added taken back out.
  */
 export function directDepositGate(record: Pick<TopUpRecord, "deposit" | "handoff">): bigint {
   const asked = BigInt(record.deposit?.amount ?? "0");
@@ -961,7 +959,8 @@ export function directDepositGate(record: Pick<TopUpRecord, "deposit" | "handoff
   if (handoff?.quotedDeposit !== undefined) return BigInt(handoff.quotedDeposit);
   if (handoff !== undefined && handoff.tier === "pool" && handoff.external === undefined) {
     const keep = BigInt(handoff.keepNativeForFees);
-    const carried = keep + BigInt(handoff.keepAliveNative ?? "0");
+    const carried =
+      keep + BigInt(handoff.keepAliveNative ?? "0") + BigInt(handoff.askRoundingNative ?? "0");
     if (asked > carried) {
       return (
         keep + ((asked - carried) * 10_000n) / BigInt(Math.round((100 + DIRECT_SLIPPAGE_PCT) * 100))
@@ -974,10 +973,9 @@ export function directDepositGate(record: Pick<TopUpRecord, "deposit" | "handoff
 export const routeOf = (sourceId: string): RequestRecord["route"] =>
   isMeldSourceId(sourceId) ? meldMethodFor(sourceId) : "crypto";
 
-/** The rail a source runs on: Meld for a fiat source, the manual deposit for a direct Asset Hub
- *  source, Chainflip for every other coin. */
+/** The rail a source runs on: Meld for a fiat source, the manual deposit for every other. */
 export const railProviderOf = (sourceId: string): RailState["provider"] =>
-  isMeldSourceId(sourceId) ? "meld" : isDirectSourceId(sourceId) ? "manual" : "chainflip";
+  isMeldSourceId(sourceId) ? "meld" : "manual";
 
 let clock: () => number = Date.now;
 
@@ -1113,6 +1111,47 @@ export function depositLeftAtOf(
   const worker = record.witnesses.worker;
   if (worker?.known !== true) return undefined;
   return worker.depositLeftAt ?? record.depositDroppedAt;
+}
+
+/** The worker's stamp of when it first held the deposit for the pool's price, which a job that
+ *  failed on that wait keeps. The worker stamps any money on the account, a direct deposit short
+ *  of the amount asked included, so its word counts only once the record took the deposit: not
+ *  while the deposit is awaited, nor on a record that ended there. */
+export function priceWaitStampOf(
+  record: Pick<TopUpRecord, "status" | "failure" | "witnesses">,
+): number | undefined {
+  const worker = record.witnesses.worker;
+  if (worker?.known !== true || topUpRankOf(record) === 0) return undefined;
+  return worker.priceWaitSince;
+}
+
+/** Since when the worker has held the deposit for the pool's price, while it does: a top-up that
+ *  failed waits no longer, whatever its job kept. */
+export const priceWaitSinceOf = (
+  record: Pick<TopUpRecord, "status" | "failure" | "witnesses">,
+): number | undefined => (record.status.kind === "failed" ? undefined : priceWaitStampOf(record));
+
+/** A direct deposit whose wait on the pool's price the worker stopped with the deposit still on
+ *  its account: the buyer asked for it back, or the deposit window ended the wait. */
+export function pausedOnPrice(
+  record: Pick<TopUpRecord, "ref" | "status" | "failure" | "witnesses">,
+): boolean {
+  const worker = record.witnesses.worker;
+  return (
+    isDirectDeposit(record) &&
+    worker?.known === true &&
+    (worker.failure === "expired" || worker.failure === "cancelled") &&
+    priceWaitStampOf(record) !== undefined
+  );
+}
+
+/** What the app last read on the top-up's own account, in base units of the token its route
+ *  converts: at the best block, where the worker converts, else at the finalized one. Absent
+ *  until the app has read the account. */
+export function depositHeldOf(record: Pick<TopUpRecord, "witnesses">): bigint | undefined {
+  const { best, finalized } = record.witnesses.chain ?? {};
+  const read = best ?? finalized;
+  return read === undefined ? undefined : BigInt(read.burnerNative);
 }
 
 /** The deposit reached the account and left the best chain, and the worker has not seen it back:
