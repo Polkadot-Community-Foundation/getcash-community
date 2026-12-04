@@ -72,7 +72,6 @@ jobs:
           dependency-cache: "false"
           artifact-name: ""
           chain-overlay: networks/polkadot
-          chainflip-channels: "false"
           meld-base-url: ${{ vars.PRODUCTION_MELD_BASE_URL }}
           # The Host's id for getcash is its domain, the name pointed at this build.
           meld-product-id: ${{ vars.PRODUCTION_DOMAIN }}
@@ -214,7 +213,7 @@ jobs:
             '{
               app: "getcash", environment: "production", release: $release, records: $records,
               commit: $commit, run: $run, actor: $actor, domain: $domain,
-              build: { meldBaseUrl: $meld, adapterAuth: "personhood", chainflipChannels: false, sentry: false,
+              build: { meldBaseUrl: $meld, adapterAuth: "personhood", sentry: false,
                        assetHubGenesis: $network[0].assetHub.genesis, peopleGenesis: $network[0].people.genesis },
               toolchain: { node: $node, pnpm: $pnpm, kubo: $kubo },
               sha256: { "app.car": $app_car, "icon.car": $icon_car },

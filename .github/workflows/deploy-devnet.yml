@@ -27,7 +27,6 @@ jobs:
       - uses: ./.github/actions/build-site
         with:
           faucet-seed: ${{ secrets.VITE_FAUCET_SEED }}
-          chainflip-broker-api-key: ${{ secrets.VITE_CHAINFLIP_BROKER_API_KEY }}
           meld-base-url: ${{ secrets.VITE_MELD_BASE_URL }}
           # The Host's id for getcash is its domain, the name the deploy job publishes.
           meld-product-id: getcash.dot
