@@ -7,6 +7,7 @@ import {
   CONVERTING_STEP_ORDER,
   DEPOSIT_EXPIRED_REASON,
   FUNDING_HELD_REASON,
+  FUNDING_PAUSED_REASON,
   PROVISIONAL_REVERT_MS,
   SIGHTING_DROPPED_AFTER_MS,
   buyerPaid,
@@ -16,6 +17,8 @@ import {
   isConvertingStep,
   isDirectDeposit,
   isTerminal,
+  pausedOnPrice,
+  priceWaitSinceOf,
   rankOf,
   seenOnBurner,
   type ConvertingStep,
@@ -34,7 +37,6 @@ import {
   burnerFinal,
   burnerSighted,
   burnerSightingRetracted,
-  chainflipObserved,
   statusObserved,
   workerObserved,
 } from "../facts";
@@ -47,15 +49,15 @@ type UserObservation = Extract<Observation, { source: "user" }>;
 type HostObservation = Extract<Observation, { source: "host" }>;
 type ProviderResult = Extract<Observation, { source: "provider"; result: unknown }>;
 /** The fields a positive money observation clears from a record it resurrects, the mismatch a
- *  Polkadot deposit drops once it is settled one way or the other, and the early claim word a
- *  retry drops. */
+ *  Polkadot deposit drops once it is settled one way or the other, and the early claim word and
+ *  the claim's amount a retry drops. */
 type ClearedField =
   | "cancelledAt"
   | "failureReason"
-  | "refunded"
   | "failure"
   | "depositMismatch"
   | "creditedAt"
+  | "claimAmount"
   | "depositDroppedAt";
 
 const EXPIRED_FAILURE: RequestFailure = {
@@ -161,7 +163,7 @@ function moneySeen(
   }
   if (rankOf(record) !== 0) return record;
   const seen: TopUpRecord = {
-    ...without(record, ["cancelledAt", "failureReason", "refunded", "failure"]),
+    ...without(record, ["cancelledAt", "failureReason", "failure"]),
     status: { kind: "deposit-seen", at, assurance, via },
     funded: earliest(record.funded, at),
   };
@@ -310,7 +312,7 @@ function applyCoreState(record: TopUpRecord, at: number, state: PaymentState): T
       };
     }
     case "swapping": {
-      let seen = chainflipObserved(next, state, at);
+      let seen = next;
       // Core's view of the rail counts only while no provider poll has reported.
       if (seen.witnesses.provider === undefined) {
         const rail = mergeRail(
@@ -334,21 +336,8 @@ function applyCoreState(record: TopUpRecord, at: number, state: PaymentState): T
       // from when it left, and ends the request itself.
       const windowClosed = state.failure.kind === "stale" || state.failure.kind === "expired";
       if (windowClosed && depositGone(record)) return next;
-      const refundLike =
-        state.failure.kind === "refunded" || state.failure.kind === "refund-failed";
-      const refunded = refundLike ? true : next.refunded;
-      const failure: RequestFailure = {
-        ...state.failure,
-        step: stepLeft(rankOf(record)),
-        ...(refunded === undefined ? {} : { refunded }),
-        ...(state.refund === undefined ? {} : { refund: state.refund }),
-      };
-      const detailed: TopUpRecord = {
-        ...next,
-        failure,
-        failureReason: failure.message,
-        ...(refunded === undefined ? {} : { refunded }),
-      };
+      const failure: RequestFailure = { ...state.failure, step: stepLeft(rankOf(record)) };
+      const detailed: TopUpRecord = { ...next, failure, failureReason: failure.message };
       // A non-recoverable failure past deposit-seen only updates the detail: the money leg is
       // the worker's to fail.
       if (atSideExit(record) || (rankOf(record) > 1 && !state.failure.recoverable)) {
@@ -365,7 +354,7 @@ function applyCoreClaim(record: TopUpRecord, claimed: string | undefined): TopUp
   return claimed !== undefined && record.claimed === undefined ? { ...record, claimed } : record;
 }
 
-/** The amount a claim credited, or undefined when the worker recorded none. */
+/** A claim's amount, or undefined when the worker recorded none. */
 function claimedAmount(amount: string | undefined): string | undefined {
   return amount !== undefined && amount !== "" && BigInt(amount) > 0n ? amount : undefined;
 }
@@ -377,6 +366,7 @@ function workerWitness(job: WorkerJobView, at: number): Witnesses["worker"] {
     done: job.done,
     fundsSeenAt: job.fundsSeenAt,
     ...(job.depositLeftAt === undefined ? {} : { depositLeftAt: job.depositLeftAt }),
+    ...(job.priceWaitSince === undefined ? {} : { priceWaitSince: job.priceWaitSince }),
     lastTickAt: job.lastTickAt,
     at,
     ...(job.workedMs === undefined ? {} : { workedMs: job.workedMs }),
@@ -416,7 +406,8 @@ function applyWorker(record: TopUpRecord, at: number, job: WorkerJobView | null)
     next = sightingDropped(next, emptyReadAt - SIGHTING_DROPPED_AFTER_MS);
   }
   if (heldReadAt !== undefined && !readEmpty) next = undropped(next);
-  if (job.fundsSeenAt !== null) {
+  // A sighting from before the buyer took the deposit back is of money no longer there.
+  if (job.fundsSeenAt !== null && job.fundsSeenAt > (next.depositTakenBackAt ?? 0)) {
     next = moneySeen(undropped(next), job.fundsSeenAt, "finalized", "worker");
   }
   // The host's early word: every mint is in a block. Kept through a reorg or a further attempt;
@@ -429,6 +420,14 @@ function applyWorker(record: TopUpRecord, at: number, job: WorkerJobView | null)
     next.creditedAt === undefined
   ) {
     next = { ...next, creditedAt: claim.at };
+  }
+  // What the claim in flight is registered for: a later attempt's amount replaces it.
+  const registered =
+    job.phase !== "failed" && (claim?.phase === "registering" || claim?.phase === "claiming")
+      ? claimedAmount(claim.amount)
+      : undefined;
+  if (registered !== undefined && registered !== next.claimAmount) {
+    next = { ...next, claimAmount: registered };
   }
   const rank = rankOf(next);
   if (job.claim?.phase === "claimed") {
@@ -467,6 +466,16 @@ function applyWorker(record: TopUpRecord, at: number, job: WorkerJobView | null)
         kind: "mint",
         step: rank >= 3 ? "mint" : "swap",
         message: FUNDING_HELD_REASON,
+        recoverable: true,
+      });
+    }
+    if (pausedOnPrice(next)) {
+      // The wait on the price stopped with the deposit still on the burner: recoverable, since a
+      // re-sent hand-off re-arms the job to go on waiting. The buyer reads the app's own words.
+      return failed(next, at, {
+        kind: "mint",
+        step: rank >= 3 ? "mint" : "swap",
+        message: FUNDING_PAUSED_REASON,
         recoverable: true,
       });
     }
@@ -511,8 +520,7 @@ function applyWorker(record: TopUpRecord, at: number, job: WorkerJobView | null)
 
 function applyProviderResult(record: TopUpRecord, observation: ProviderResult): TopUpRecord {
   const { at, result } = observation;
-  // The record's own rail keeps its provider; a poll never rewrites it (a manual-rail record
-  // stays manual under a Chainflip-shaped failure report).
+  // The record's own rail keeps its provider; a poll never rewrites it.
   const rail = mergeRail(
     record.rail,
     railFromSwapStatus(record.rail.provider, result, at, observation.delayed),
@@ -543,15 +551,11 @@ function applyProviderResult(record: TopUpRecord, observation: ProviderResult): 
     (rankOf(next) === 0 || seenOnlyByProvider) &&
     !atSideExit(next)
   ) {
-    // A refund-like failure marks the record refunded, as core's own failure does.
-    const refundLike = rail.failure.kind === "refunded" || rail.failure.kind === "refund-failed";
-    const refunded = refundLike ? true : next.refunded;
-    return failed(refunded === undefined ? next : { ...next, refunded }, at, {
+    return failed(next, at, {
       kind: rail.failure.kind,
       step: "deposit",
       message: rail.failure.message,
       recoverable: false,
-      ...(refunded === undefined ? {} : { refunded }),
     });
   }
   return next;
@@ -718,15 +722,22 @@ function applyUser(record: TopUpRecord, observation: UserObservation): TopUpReco
         record.failure?.step === "mint"
           ? { kind: "claiming", at }
           : { kind: "converting", at, step };
-      return { ...without(record, ["failure", "failureReason", "creditedAt"]), status };
+      return {
+        ...without(record, ["failure", "failureReason", "creditedAt", "claimAmount"]),
+        status,
+        retries: (record.retries ?? 0) + 1,
+      };
     }
     case "meld-submitted":
       return record.meldSubmittedAt === undefined ? { ...record, meldSubmittedAt: at } : record;
     case "deposit-skipped":
       return record.depositSkippedAt === undefined ? { ...record, depositSkippedAt: at } : record;
     case "deposit-accepted": {
-      // Only a request still on its deposit takes new terms; one that has moved on keeps its own.
-      if (record.status.kind !== "awaiting-deposit" || record.deposit === undefined) return record;
+      // Only a request still on its deposit, or one whose worker holds the deposit for the price,
+      // takes new terms; one that has moved on keeps its own.
+      const open =
+        record.status.kind === "awaiting-deposit" || priceWaitSinceOf(record) !== undefined;
+      if (!open || record.deposit === undefined) return record;
       const { terms } = observation;
       return without(
         {
@@ -741,6 +752,13 @@ function applyUser(record: TopUpRecord, observation: UserObservation): TopUpReco
         },
         ["depositMismatch"],
       );
+    }
+    case "deposit-taken-back": {
+      const { status } = record;
+      if (status.kind !== "failed" || !status.recoverable || record.failure?.step !== "swap") {
+        return record;
+      }
+      return { ...expired(record, at), depositTakenBackAt: at };
     }
     case "payment-requested": {
       // The purse is asked for the claim's fee: the attempt, its id and the fee's round are
@@ -770,8 +788,6 @@ function applyUser(record: TopUpRecord, observation: UserObservation): TopUpReco
       if (recovery.depositToken === observation.token) return record;
       return { ...record, recovery: { ...recovery, depositToken: observation.token } };
     }
-    case "channel-opened":
-    case "swap-opened":
     case "sale-unfundable":
       return record;
   }

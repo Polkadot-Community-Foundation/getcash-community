@@ -1,17 +1,16 @@
 // The top-up transition table through the reducer: one `it` per transition of the design's table.
 
 import { describe, expect, it } from "vitest";
-import type { ChainflipProgressFacts, PaymentState, SwapStatusResult } from "@getsome/core";
-import { chainflipObserved } from "../app/funding/requests/facts";
+import type { PaymentState, SwapStatusResult } from "@getsome/core";
 import { migrateRecord } from "../app/funding/requests/migrate";
 import {
   buyerPaid,
   DEPOSIT_EXPIRED_REASON,
   depositGone,
   FUNDING_HELD_REASON,
+  FUNDING_PAUSED_REASON,
   paymentWatchUntil,
   PROVISIONAL_REVERT_MS,
-  type ChainflipFacts,
   type DepositSeenVia,
   type Observation,
   type RequestRecord,
@@ -45,12 +44,6 @@ const DECLINED = "Your bank declined the payment. Check your card details or try
 const declined: SwapStatusResult = {
   status: "failed",
   depositFailure: { reason: { code: "declined", message: DECLINED }, kind: "deposit-rejected" },
-};
-const RETURNED = "The deposit didn't go through. It is being returned to your recovery address.";
-/** A Chainflip refund as `recordFailureReason` reports it through the provider path. */
-const returned: SwapStatusResult = {
-  status: "failed",
-  depositFailure: { reason: { message: RETURNED }, kind: "refunded" },
 };
 
 /** A fixture as the reducer first sees it: migrated at the fixture instant. */
@@ -318,26 +311,6 @@ describe("request reducer: top-up transitions", () => {
     expect(railOnly.failure).toBeUndefined();
     expect(railOnly.failureReason).toBeUndefined();
     expect(railOnly.rail.stage).toBe("failed");
-
-    // A refund-like failure marks the record refunded, as core's own failure does. The record's
-    // rail keeps its own provider.
-    const refunded = reduce(awaiting(), {
-      source: "provider",
-      at: at(1),
-      provider: "chainflip",
-      result: returned,
-    });
-    expect(refunded.status).toEqual({ kind: "failed", at: at(1), recoverable: false });
-    expect(refunded.refunded).toBe(true);
-    expect(refunded.failure).toEqual({
-      kind: "refunded",
-      step: "deposit",
-      message: RETURNED,
-      recoverable: false,
-      refunded: true,
-    });
-    expect(refunded.failureReason).toBe(RETURNED);
-    expect(refunded.rail.provider).toBe("manual");
   });
 
   it("provider received then failed → failed non-recoverable; after a worker sighting the failure is rail only", () => {
@@ -566,6 +539,17 @@ describe("request reducer: top-up transitions", () => {
     expect(retried.failureReason).toBeUndefined();
   });
 
+  it("counts the user's retries", () => {
+    const held = (time: number) =>
+      worker(time, job({ phase: "failed", failure: "held", fundsSeenAt: at(1), lastTickAt: time }));
+    const retry = (time: number): Observation => ({ source: "user", at: time, event: "retry" });
+    const failed = reduce(converting(), held(at(5)));
+    expect(failed.retries).toBeUndefined();
+    const once = reduce(failed, retry(at(6)));
+    expect(once.retries).toBe(1);
+    expect(reduce(reduce(once, held(at(7))), retry(at(8))).retries).toBe(2);
+  });
+
   it("worker expired at rank 1 → ignored", () => {
     const seen = reduce(awaiting(), chain(at(1), FUNDS, "finalized"));
     expect(seen.status.kind).toBe("deposit-seen");
@@ -581,6 +565,59 @@ describe("request reducer: top-up transitions", () => {
       phase: "failed",
       failure: "expired",
     });
+  });
+
+  it.each(["expired", "cancelled"])(
+    "worker %s on a wait on the price → failed(recoverable) in the app's words, a direct deposit only",
+    (failure) => {
+      const stopped = worker(
+        at(3),
+        job({
+          phase: "failed",
+          failure,
+          lastError: "cancelled by the surface",
+          priceWaitSince: at(2),
+          lastTickAt: at(3),
+        }),
+      );
+      const paused = reduce(reduce(awaiting(), chain(at(1), FUNDS, "finalized")), stopped);
+      expect(paused.status).toEqual({ kind: "failed", at: at(3), recoverable: true });
+      expect(paused.failure).toEqual({
+        kind: "mint",
+        step: "swap",
+        message: FUNDING_PAUSED_REASON,
+        recoverable: true,
+      });
+      expect(paused.failureReason).toBe(FUNDING_PAUSED_REASON);
+
+      const retried = reduce(paused, { source: "user", at: at(4), event: "retry" });
+      expect(retried.status).toEqual({ kind: "converting", at: at(4), step: "swap" });
+
+      const paid = reduce(card(), chain(at(1), FUNDS, "finalized"));
+      const ignored = reduce(paid, stopped);
+      expect(ignored.status).toEqual(paid.status);
+      expect(ignored.failure).toBeUndefined();
+    },
+  );
+
+  it("deposit taken back → expired, a failed conversion only; the job's old sighting does not undo it", () => {
+    const takenBack: Observation = { source: "user", at: at(4), event: "deposit-taken-back" };
+    const held = job({ phase: "failed", failure: "held", fundsSeenAt: at(1), lastTickAt: at(3) });
+    const ended = reduce(reduce(converting(), worker(at(3), held)), takenBack);
+    expect(ended.status).toEqual({ kind: "expired", at: at(4) });
+    expect(ended.failureReason).toBe(DEPOSIT_EXPIRED_REASON);
+    expect(reduce(ended, worker(at(5), held)).status).toEqual(ended.status);
+
+    // A deposit the job sees after that is money again.
+    const seenAgain = job({ phase: "swap", fundsSeenAt: at(6), lastTickAt: at(7) });
+    expect(reduce(ended, worker(at(7), seenAgain)).status.kind).toBe("converting");
+
+    const live = converting();
+    expect(reduce(live, takenBack)).toBe(live);
+    const unclaimed = job({ phase: "failed", failure: "claim", done: true, fundsSeenAt: at(1) });
+    const atTheClaim = reduce(live, worker(at(3), unclaimed));
+    expect(atTheClaim.failure?.step).toBe("mint");
+    expect(reduce(atTheClaim, takenBack)).toBe(atTheClaim);
   });
 
   it("worker claim failure → failed(recoverable) at the mint step; user retry → claiming", () => {
@@ -761,6 +798,10 @@ describe("request reducer: top-up transitions", () => {
     const retried = reduce(failed, { source: "user", at: at(9), event: "retry" });
     expect(retried.status).toEqual({ kind: "claiming", at: at(9) });
     expect(retried.creditedAt).toBeUndefined();
+    expect(failed.claimAmount).toBe(CLAIM.amount);
+    expect(retried.claimAmount).toBeUndefined();
+    // The failed job's claim says nothing of the attempt the retry starts.
+    expect(reduce(retried, worker(at(10), failedJob("claim"))).claimAmount).toBeUndefined();
 
     // A failed job's last host word never stamps a record.
     const registered = reduce(
@@ -768,6 +809,41 @@ describe("request reducer: top-up transitions", () => {
       worker(at(3), claimingJob(at(3), { ...CLAIM, phase: "claiming", at: at(3) })),
     );
     expect(reduce(registered, worker(at(8), failedJob("claim"))).creditedAt).toBeUndefined();
+  });
+
+  it("keeps what the claim in flight is registered for, and a later attempt's amount replaces it", () => {
+    const steps: [string, NonNullable<WorkerJobView["claim"]>, string | undefined][] = [
+      ["sizing", { phase: "sizing", credited: "0", at: 0 }, undefined],
+      ["registering", { ...CLAIM, phase: "registering", at: at(3) }, "25250000"],
+      ["claiming", { ...CLAIM, phase: "claiming", at: at(3) }, "25250000"],
+      ["next attempt, sizing", { phase: "sizing", credited: "10000000", at: 0 }, "25250000"],
+      [
+        "next attempt, registering",
+        { phase: "registering", amount: "15250000", credited: "10000000", at: at(3) },
+        "15250000",
+      ],
+    ];
+    let record = converting();
+    steps.forEach(([name, claim, registered], index) => {
+      record = reduce(record, worker(at(3 + index), claimingJob(at(3 + index), claim)));
+      expect(record.claimAmount, name).toBe(registered);
+      expect(record.claimed, name).toBeUndefined();
+    });
+
+    const claimed = reduce(
+      record,
+      worker(
+        at(9),
+        claimingJob(at(9), {
+          phase: "claimed",
+          amount: "25250000",
+          credited: "25250000",
+          at: at(9),
+        }),
+      ),
+    );
+    expect(claimed.claimed).toBe("25250000");
+    expect(claimed.claimAmount).toBe("15250000");
   });
 
   it("unchanged observation returns the same object reference", () => {
@@ -794,25 +870,18 @@ describe("request reducer: top-up transitions", () => {
 
 describe("request reducer: top-up timeline facts", () => {
   type Swap = Extract<PaymentState, { phase: "swapping" }>["swap"];
-  const chainflipRecord = () => migrated(awaitingDepositCryptoRecord, requestRefOf("btc", 3));
-  const deposit = { address: "bc1q", amount: 1n, formatted: "1", assetSymbol: "BTC", expiresAt: 0 };
-  const swapping = (
-    time: number,
-    swap: Swap,
-    progress?: ChainflipProgressFacts,
-    egressScheduledAt?: number,
-  ): Observation => ({
+  const deposit = {
+    address: "5Burner",
+    amount: 1n,
+    formatted: "1",
+    assetSymbol: "DOT",
+    expiresAt: 0,
+  };
+  /** Core's view of the rail, as a session reports it before any provider poll has. */
+  const swapping = (time: number, swap: Swap): Observation => ({
     source: "core",
     at: time,
-    state: {
-      phase: "swapping",
-      sourceId: "btc",
-      quote: null,
-      deposit,
-      swap,
-      progress,
-      egressScheduledAt,
-    },
+    state: { phase: "swapping", sourceId: "dot-assethub", quote: null, deposit, swap },
   });
   const topUp = (record: RequestRecord): TopUpRecord => {
     if (record.kind !== "top-up") throw new Error("not a top-up");
@@ -836,7 +905,7 @@ describe("request reducer: top-up timeline facts", () => {
 
   it("stamps each provider status at its first read; a later read never moves a stamp", () => {
     const statuses: Swap[] = ["receiving", "swapping", "swapping", "sending", "sent", "complete"];
-    const chainflip = statuses.map((status, i) => swapping(at(i + 1), status));
+    const core = statuses.map((status, i) => swapping(at(i + 1), status));
     const meldStatuses: Swap[] = ["waiting", "receiving", "sending", "receiving", "sending"];
     // The second `receiving` is Meld's ERROR after SETTLING.
     const meldReads = meldStatuses.map((status, i) => ({
@@ -845,8 +914,8 @@ describe("request reducer: top-up timeline facts", () => {
     }));
     const cases: [RequestRecord, Observation[], TopUpRecord["observedAt"]][] = [
       [
-        chainflipRecord(),
-        chainflip,
+        awaiting(),
+        core,
         { receiving: at(1), swapping: at(2), sending: at(4), sent: at(5), complete: at(6) },
       ],
       [
@@ -860,80 +929,22 @@ describe("request reducer: top-up timeline facts", () => {
     }
   });
 
-  it("keeps Chainflip's progress facts, and no later read moves one back", () => {
-    const first = {
-      depositConfirmations: 1,
-      requiredConfirmations: 3,
-      estimatedDurationsSeconds: { deposit: 600, swap: 12, egress: 30 },
-    };
-    const second = { depositConfirmations: 2, boostedAt: 5 };
-    const swap = {
-      chunks: { executed: 1, remaining: 3 },
-      swapScheduledAt: 7,
-      estimatedDurationsSeconds: { swap: 15 },
-      lastStatechainUpdateAt: 10,
-    };
-    // Fewer confirmations and chunks, an earlier schedule and clock and a second boost move
-    // nothing back.
-    const stale = {
-      depositConfirmations: 1,
-      boostedAt: 6,
-      swapScheduledAt: 6,
-      chunks: { executed: 0, remaining: 4 },
-      swapRescheduledAt: 8,
-      lastStatechainUpdateAt: 9,
-    };
-    const factsAndClock = (record: TopUpRecord) => ({
-      ...record.chainflip,
-      ...record.witnesses.chainflip,
-    });
-    replay(chainflipRecord(), factsAndClock, [
-      [swapping(at(1), "receiving", first), { ...first, confirmationsAt: at(1) }],
-      [swapping(at(2), "receiving", second), { ...second, confirmationsAt: at(2) }],
-      [
-        swapping(at(3), "swapping", swap),
-        {
-          ...swap,
-          chunksAt: at(3),
-          estimatedDurationsSeconds: { deposit: 600, swap: 15, egress: 30 },
-        },
-      ],
-      [swapping(at(4), "swapping", stale), { swapRescheduledAt: 8 }],
-      [swapping(at(5), "sending", undefined, 9), { egressScheduledAt: 9 }],
-    ]);
-  });
-
-  it("returns the record a repeated Chainflip read leaves as it was; the clock is a witness", () => {
-    const progress = (clock: number): ChainflipProgressFacts => ({
-      depositConfirmations: 1,
-      chunks: { executed: 1, remaining: 3 },
-      estimatedDurationsSeconds: { swap: 12 },
-      lastStatechainUpdateAt: clock,
-    });
-    const first = chainflipObserved(topUp(chainflipRecord()), { progress: progress(10) }, at(1));
-    expect(chainflipObserved(first, { progress: progress(10) }, at(2))).toBe(first);
-
-    const ticked = chainflipObserved(first, { progress: progress(11) }, at(3));
-    expect(ticked.chainflip).toBe(first.chainflip);
-    expect(ticked.witnesses.chainflip).toEqual({ lastStatechainUpdateAt: 11 });
-  });
-
-  it("keeps Chainflip's code for a rejected deposit on the failure", () => {
+  it("keeps the rail's code for a rejected deposit on the failure", () => {
     const failure = {
       kind: "deposit-rejected",
       step: "deposit",
-      message: "below minimum",
+      message: "declined",
       recoverable: false,
-      code: "BelowMinimumDeposit",
+      code: "declined",
     } as const;
-    const state: PaymentState = { phase: "failed", sourceId: "btc", failure };
-    const record = reduce(chainflipRecord(), { source: "core", at: at(1), state });
-    expect(topUp(record).failure?.code).toBe("BelowMinimumDeposit");
+    const state: PaymentState = { phase: "failed", sourceId: "dot-assethub", failure };
+    const record = reduce(awaiting(), { source: "core", at: at(1), state });
+    expect(topUp(record).failure?.code).toBe("declined");
   });
 
   it.each([
     ["Meld", card, meld(at(1), { status: "receiving" }), "rail"],
-    ["Chainflip", chainflipRecord, swapping(at(1), "receiving"), "core"],
+    ["core", awaiting, swapping(at(1), "receiving"), "core"],
   ] satisfies [string, () => RequestRecord, Observation, DepositSeenVia][])(
     "stamps the app's burner reads after %s saw the deposit; only a final one reaches Received",
     (_, start, providerSaw, via) => {
