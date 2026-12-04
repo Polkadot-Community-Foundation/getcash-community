@@ -16,20 +16,6 @@ inputs:
       Optional VITE_FAUCET_SEED, inlined into the bundle at build time. Empty is
       valid; the build then has no demo faucet.
     default: ""
-  chainflip-broker-api-key:
-    description: >
-      VITE_CHAINFLIP_BROKER_API_KEY, the Broker-as-a-Service key the Chainflip deposit
-      channels open on, inlined at build time. An empty value fails the build (see
-      require-secrets): without a key the build shows the crypto withdrawal
-      destinations as not available and opens no channel.
-    default: ""
-  chainflip-channels:
-    description: >
-      Whether the build opens Chainflip deposit channels: "true" needs
-      chainflip-broker-api-key, as above. "false" builds without one, with the crypto
-      withdrawal destinations shown as not available, and fails if a key is given, so a
-      build that must not carry it cannot inline it by mistake.
-    default: "true"
   meld-base-url:
     description: >
       VITE_MELD_BASE_URL, the adapter origin the Meld card and bank rail talks to,
@@ -54,9 +40,9 @@ inputs:
   offramp-lanes:
     description: >
       Optional VITE_OFFRAMP_LANES, the off-ramp lanes card and bank sales go through, best first,
-      by asset id, not Meld code (e.g. usdt@assethub,dot@assethub,usdc@arbitrum,usdc@solana).
-      Empty uses the build's default, the direct Asset Hub sales only: the Chainflip swap lanes
-      (usdc@arbitrum, usdc@solana) are offered only when listed here.
+      by asset id, not Meld code (e.g. usdt@assethub,dot@assethub). Empty uses the build's
+      default, USDT then DOT. Only the direct Asset Hub sales are sold: any other asset listed
+      here (usdc@assethub) is ignored with a warning.
     default: ""
   top-up-minimum:
     description: >
@@ -87,13 +73,12 @@ inputs:
     default: "22"
   require-secrets:
     description: >
-      Whether an empty meld-base-url, meld-product-id or chainflip-broker-api-key is a
-      build failure. True for anything that deploys. Pass false only where the values
+      Whether an empty meld-base-url or meld-product-id is a build failure. True for
+      anything that deploys. Pass false only where the values
       are legitimately unavailable rather than forgotten: a fork or Dependabot PR cannot
       read repo secrets, and its deploy job is skipped anyway, so failing the build
       there would gate the PR on a secret it can never have. Such a build carries the
-      offline fake Meld client and cannot open a Chainflip channel, and must never be
-      deployed.
+      offline fake Meld client and must never be deployed.
     default: "true"
   chain-overlay:
     description: >
@@ -256,7 +241,6 @@ runs:
       shell: bash
       env:
         VITE_FAUCET_SEED: ${{ inputs.faucet-seed }}
-        VITE_CHAINFLIP_BROKER_API_KEY: ${{ inputs.chainflip-broker-api-key }}
         VITE_MELD_BASE_URL: ${{ inputs.meld-base-url }}
         VITE_MELD_PRODUCT_ID: ${{ inputs.meld-product-id }}
         VITE_ADAPTER_AUTH: ${{ inputs.adapter-auth }}
@@ -265,7 +249,6 @@ runs:
         VITE_TOP_UP_MAXIMUM: ${{ inputs.top-up-maximum }}
         VITE_SENTRY_DSN: ${{ inputs.sentry-dsn }}
         REQUIRE_SECRETS: ${{ inputs.require-secrets }}
-        CHAINFLIP_CHANNELS: ${{ inputs.chainflip-channels }}
       run: |
         case "$VITE_ADAPTER_AUTH" in
           dev | personhood) ;;
@@ -287,26 +270,6 @@ runs:
             exit 1
           fi
           echo "::warning::VITE_MELD_PRODUCT_ID is empty (secrets unavailable for this build). Building with the fallback product id; this artifact must not be deployed."
-        fi
-        case "$CHAINFLIP_CHANNELS" in
-          true | false) ;;
-          *)
-            echo "::error::chainflip-channels must be true or false, not \"$CHAINFLIP_CHANNELS\"."
-            exit 1
-            ;;
-        esac
-        if [ "$CHAINFLIP_CHANNELS" = "false" ]; then
-          if [ -n "$VITE_CHAINFLIP_BROKER_API_KEY" ]; then
-            echo "::error::chainflip-channels is false, but a Chainflip broker key was given. A build without Chainflip channels must not carry one."
-            exit 1
-          fi
-          echo "Building without Chainflip channels: the crypto withdrawal destinations show as not available."
-        elif [ -z "$VITE_CHAINFLIP_BROKER_API_KEY" ]; then
-          if [ "$REQUIRE_SECRETS" = "true" ]; then
-            echo "::error::VITE_CHAINFLIP_BROKER_API_KEY is empty. Set the repo secret VITE_CHAINFLIP_BROKER_API_KEY to the Broker-as-a-Service API key; a deployable build must be able to open Chainflip channels."
-            exit 1
-          fi
-          echo "::warning::VITE_CHAINFLIP_BROKER_API_KEY is empty (secrets unavailable for this build). Building with the crypto withdrawals shown as not available; this artifact must not be deployed."
         fi
         pnpm build
 
