@@ -6,19 +6,15 @@ description: Install deps, run typecheck + unit tests, build the static site, up
 
 inputs:
   artifact-name:
-    description: Name to upload the built site under; the deploy workflow downloads it by this name.
+    description: >
+      Name to upload the built site under; the deploy workflow downloads it by this name.
+      Empty uploads nothing, for a build that must not become a GitHub Actions artifact:
+      any signed-in GitHub user can download the artifacts of a public repository.
     default: site
   faucet-seed:
     description: >
       Optional VITE_FAUCET_SEED, inlined into the bundle at build time. Empty is
       valid; the build then has no demo faucet.
-    default: ""
-  chainflip-broker-api-key:
-    description: >
-      VITE_CHAINFLIP_BROKER_API_KEY, the Broker-as-a-Service key the Chainflip deposit
-      channels open on, inlined at build time. An empty value fails the build (see
-      require-secrets): without a key the build shows the crypto withdrawal
-      destinations as not available and opens no channel.
     default: ""
   meld-base-url:
     description: >
@@ -44,9 +40,9 @@ inputs:
   offramp-lanes:
     description: >
       Optional VITE_OFFRAMP_LANES, the off-ramp lanes card and bank sales go through, best first,
-      by asset id, not Meld code (e.g. usdt@assethub,dot@assethub,usdc@arbitrum,usdc@solana).
-      Empty uses the build's default, the direct Asset Hub sales only: the Chainflip swap lanes
-      (usdc@arbitrum, usdc@solana) are offered only when listed here.
+      by asset id, not Meld code (e.g. usdt@assethub,dot@assethub). Empty uses the build's
+      default, USDT then DOT. Only the direct Asset Hub sales are sold: any other asset listed
+      here (usdc@assethub) is ignored with a warning.
     default: ""
   top-up-minimum:
     description: >
@@ -64,16 +60,35 @@ inputs:
       Empty is valid and is the opt-out: the build then carries no Sentry code and makes no
       request to Sentry, which a later step checks.
     default: ""
+  dependency-cache:
+    description: >
+      Whether to restore and save the pnpm store through the Actions cache. A run can restore
+      caches that other runs saved, including the default branch's, so a build that is
+      published should pass "false" and install every package from the registry.
+    default: "true"
+  node-version:
+    description: >
+      The Node.js version to build with. A build that is published should pass an exact
+      version, so that a rebuild of its commit uses the same toolchain.
+    default: "22"
   require-secrets:
     description: >
-      Whether an empty meld-base-url, meld-product-id or chainflip-broker-api-key is a
-      build failure. True for anything that deploys. Pass false only where the values
+      Whether an empty meld-base-url or meld-product-id is a build failure. True for
+      anything that deploys. Pass false only where the values
       are legitimately unavailable rather than forgotten: a fork or Dependabot PR cannot
       read repo secrets, and its deploy job is skipped anyway, so failing the build
       there would gate the PR on a secret it can never have. Such a build carries the
-      offline fake Meld client and cannot open a Chainflip channel, and must never be
-      deployed.
+      offline fake Meld client and must never be deployed.
     default: "true"
+  chain-overlay:
+    description: >
+      Optional directory inside the repository with another network's chain facts, laid out as
+      in the repository: packages/core/src/network.json, .papi/polkadot-api.json and one
+      .papi/metadata/<entry>.scale per committed papi entry, and nothing else. The gates run on
+      the tree as committed; the facts are then copied over it, the descriptors regenerated,
+      both typechecks and the unit tests that hold on any network run again before anything is
+      built. Empty builds for the network the tree describes.
+    default: ""
 
 runs:
   using: composite
@@ -81,13 +96,13 @@ runs:
     # Before setup-node: `cache: pnpm` needs pnpm on PATH. The version comes from the
     # packageManager field in package.json.
     - name: Setup pnpm
-      uses: pnpm/action-setup@v6
+      uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
     - name: Setup Node.js
-      uses: actions/setup-node@v6
+      uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
       with:
-        node-version: "22"
-        cache: pnpm
+        node-version: ${{ inputs.node-version }}
+        cache: ${{ inputs.dependency-cache == 'true' && 'pnpm' || '' }}
 
     - name: Install dependencies
       shell: bash
@@ -110,6 +125,111 @@ runs:
       shell: bash
       run: pnpm typecheck
 
+    # The overlay may replace chain facts only, in the shape the code already reads: the
+    # committed config's entries with their own metadata files, and network.json's fields. Any
+    # other file, or a link, would replace part of the reviewed tree.
+    - name: Use the chain facts in chain-overlay
+      if: inputs.chain-overlay != ''
+      shell: bash
+      env:
+        OVERLAY: ${{ inputs.chain-overlay }}
+      run: |
+        set -euo pipefail
+        export LC_ALL=C
+        fail() {
+          echo "::error::chain-overlay \"$OVERLAY\": $1"
+          exit 1
+        }
+        overlay=$OVERLAY
+        while [[ "$overlay" == */ ]]; do overlay=${overlay%/}; done
+        [ -d "$overlay" ] && [ ! -L "$overlay" ] || fail "not a directory"
+        case "$(realpath -e -- "$overlay")/" in
+          "$PWD"/?*/) ;;
+          *) fail "not a directory inside the repository" ;;
+        esac
+
+        network=packages/core/src/network.json
+        papi=.papi/polkadot-api.json
+        entries=$(git show "HEAD:$papi" | jq -c '.entries | keys')
+        allowed=$(jq -rn --argjson entries "$entries" --arg network "$network" --arg papi "$papi" \
+          '$network, $papi, ($entries[] | ".papi/metadata/\(.).scale")' | sort)
+        found=$(cd "$overlay" && find . ! -type d -printf '%y %P\n' | sort -k2)
+        if [ "$found" != "$(sed 's/^/f /' <<< "$allowed")" ]; then
+          echo "::error::chain-overlay \"$OVERLAY\" must hold exactly these regular files, and nothing else:"
+          echo "$allowed"
+          echo "It holds (type, path):"
+          echo "$found"
+          exit 1
+        fi
+
+        # network.json: the committed file's paths with the same value types, and genesis hashes
+        # that are exactly 0x and 64 hex digits (\A and \z: jq's $ also matches before a newline).
+        shape='[paths as $p | [$p, (getpath($p) | type)]] | sort'
+        [ "$(jq -c "$shape" "$overlay/$network")" = "$(git show "HEAD:$network" | jq -c "$shape")" ] ||
+          fail "$network must have exactly the committed network.json's fields, with the same types"
+        jq -e '[.assetHub.genesis, .people.genesis] | all(test("\\A0x[0-9a-f]{64}\\z"))' \
+          "$overlay/$network" > /dev/null || fail "$network: a genesis is not a genesis hash"
+        mapfile -t genesis < <(jq -r '.assetHub.genesis, .people.genesis' "$overlay/$network")
+
+        # polkadot-api.json: papi's code generator writes these values into JavaScript unescaped,
+        # so every field is pinned down: the committed entries, each with exactly the committed
+        # fields, hashes, a plain wss URL, its own metadata file, and the genesis of the chain the
+        # committed entry stands for.
+        jq -e \
+          --slurpfile head <(git show "HEAD:$papi") \
+          --slurpfile head_network <(git show "HEAD:$network") \
+          --slurpfile network "$overlay/$network" '
+          def hash: type == "string" and test("\\A0x[0-9a-f]{64}\\z");
+          def chain($n; $genesis):
+            [("assetHub", "people") | select($n[.].genesis == $genesis)]
+            | if length == 1 then .[0] else error("no single chain has genesis \($genesis)") end;
+          ($head[0].entries | with_entries(.value = chain($head_network[0]; .value.genesis))) as $chains
+          | keys == ["descriptorPath", "entries", "version"]
+          and .version == 0
+          and .descriptorPath == ".papi/descriptors"
+          and (.entries | keys) == ($chains | keys)
+          and all(.entries | to_entries[];
+            (.value | keys) == ["codeHash", "genesis", "metadata", "wsUrl"]
+            and (.value.genesis | hash)
+            and (.value.codeHash | hash)
+            and (.value.wsUrl | type == "string" and test("\\Awss://[a-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._/-]*)?\\z"))
+            and .value.metadata == ".papi/metadata/\(.key).scale"
+            and .value.genesis == $network[0][$chains[.key]].genesis)
+        ' "$overlay/$papi" > /dev/null ||
+          fail "$papi must have the committed shape: version 0, the committed descriptor path and entries, each entry with only codeHash, genesis, metadata and wsUrl, valid hashes, a wss URL, its own metadata file and its chain's genesis from $network"
+
+        while read -r path; do
+          install -m 0644 -- "$overlay/$path" "$path"
+        done <<< "$allowed"
+        pnpm exec papi generate
+        # papi generate refreshes the installed descriptors with a package-manager install whose
+        # exit status it ignores, so check they now describe the overlay's chains.
+        for hash in "${genesis[@]}"; do
+          grep -qF -- "$hash" node_modules/@polkadot-api/descriptors/dist/index.js ||
+            fail "the generated descriptors do not name genesis $hash"
+        done
+        pnpm typecheck:packages
+        pnpm typecheck
+
+    # These tests exercise paths only a testnet build has (Skip, the simulated Meld payment), so
+    # on another network's facts they fail by design. Everything else runs again, including the
+    # check that such a build is no demo.
+    - name: Unit tests on the chain facts in chain-overlay
+      if: inputs.chain-overlay != ''
+      shell: bash
+      run: |
+        set -euo pipefail
+        testnet_only=(
+          "simulateMeldPayment walks one step at a time, never two at once"
+          "simulateMeldPayment walks the payment from the widget to the deposit, in order"
+          "Skip on a hosted Meld top-up hides on the widget's press, before the transfer is out, as on every other Skip"
+          "Skip on a hosted Meld top-up plays no provider step after a refused transfer, so the request can still be cancelled"
+          "Skip on a hosted Meld top-up plays the provider's steps once the transfer is out"
+          "Skip on a hosted Meld top-up sends the deposit on the widget's press, so leaving mid-play keeps it"
+        )
+        names=$(printf '%s\n' "${testnet_only[@]}" | sed 's/[][\.^$*+?(){}|/]/\\&/g' | paste -sd'|')
+        pnpm run test --testNamePattern "^(?!.*(?:$names)\$)"
+
     # Before the site build: nuxt generate copies public/ into .output/public, worker bundle
     # included.
     - name: Build worker bundle
@@ -120,7 +240,6 @@ runs:
       shell: bash
       env:
         VITE_FAUCET_SEED: ${{ inputs.faucet-seed }}
-        VITE_CHAINFLIP_BROKER_API_KEY: ${{ inputs.chainflip-broker-api-key }}
         VITE_MELD_BASE_URL: ${{ inputs.meld-base-url }}
         VITE_MELD_PRODUCT_ID: ${{ inputs.meld-product-id }}
         VITE_ADAPTER_AUTH: ${{ inputs.adapter-auth }}
@@ -151,13 +270,6 @@ runs:
           fi
           echo "::warning::VITE_MELD_PRODUCT_ID is empty (secrets unavailable for this build). Building with the fallback product id; this artifact must not be deployed."
         fi
-        if [ -z "$VITE_CHAINFLIP_BROKER_API_KEY" ]; then
-          if [ "$REQUIRE_SECRETS" = "true" ]; then
-            echo "::error::VITE_CHAINFLIP_BROKER_API_KEY is empty. Set the repo secret VITE_CHAINFLIP_BROKER_API_KEY to the Broker-as-a-Service API key; a deployable build must be able to open Chainflip channels."
-            exit 1
-          fi
-          echo "::warning::VITE_CHAINFLIP_BROKER_API_KEY is empty (secrets unavailable for this build). Building with the crypto withdrawals shown as not available; this artifact must not be deployed."
-        fi
         pnpm build
 
     # The opt-out is a promise about the bytes: a build without a DSN must hold no Sentry code
@@ -174,6 +286,7 @@ runs:
 
     # upload-artifact@v5 pairs with the download-artifact@v8 in the deploy-site action.
     - name: Upload build artifact
+      if: inputs.artifact-name != ''
       uses: actions/upload-artifact@v5
       with:
         name: ${{ inputs.artifact-name }}

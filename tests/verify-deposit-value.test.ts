@@ -7,16 +7,16 @@ import { describe, expect, it } from "vitest";
 import { createClient } from "polkadot-api";
 import { getWsProvider } from "polkadot-api/ws";
 import {
-  DIRECT_SLIPPAGE_PCT,
+  directSlippagePct,
   PASEO_PEOPLE_PARA_ID,
   PASEO_UNDERLYING_ASSET_ID,
+  quoteDepositValue,
   type ConversionRoute,
 } from "@getsome/funding";
 import {
   estimatePsmFundingSizing,
   estimateStableFundingSizing,
   estimateDotUsdFundingSizing,
-  quoteDepositValue,
 } from "../lib/funding-fees";
 
 /** A funded Paseo account for the fee reads; the fees do not depend on its balance. */
@@ -59,7 +59,7 @@ describe.runIf(process.env.VERIFY_DEPOSIT_VALUE === "1")("deposit value on Paseo
           ...base,
           route: c.route,
           deposit: c.deposit,
-          slippagePct: DIRECT_SLIPPAGE_PCT,
+          slippagePct: directSlippagePct(c.route),
         });
         expect(value, c.name).not.toBeNull();
         const receive = value!.receive;

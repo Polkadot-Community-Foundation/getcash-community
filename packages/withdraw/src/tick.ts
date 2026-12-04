@@ -7,7 +7,8 @@
 //
 // EVERYTHING THE KEY HOLDS LEAVES. The XCM is sized from the key's whole CASH balance after the
 // swap, read to the unit, and the PAS left for the transaction fee's headroom is reaped with the
-// account. The redeem takes everything but its fee's margin and the CASH account's minimum.
+// account, or stays with the existential deposit on a key the chain will not close. The redeem
+// takes everything but its fee's margin and the CASH account's minimum.
 //
 // EVERY READ IS AT THE BEST HEAD, and a submit is settled as soon as a best block holds it, as the
 // top up does: each step acts on what the step before did, and waiting for finality between them
@@ -22,26 +23,30 @@
 // not ours, so its balance in the landing asset is measured against a baseline taken just before
 // the XCM leaves, and the arrival is what the Asset Hub dry run said would land, less the
 // slippage the program itself allows, or the program's own floor when that is lower: a sale that
-// slips further fails the program, so nothing less can be a landing. The key must hold no CASH
-// too, which says the XCM executed on People; a deposit from elsewhere alone does not count. The
-// exit on the PSM tier, the redeem or the pool sale, is the key's own transaction on Asset Hub, so
-// the key says it ran: past the exit's nonce with its CASH gone. The success screen shows what the
-// destination received: the PSM's exact net, or else the gain measured on the destination
-// (`received`). Nothing is followed through block history: hosts serve the current head and
-// nothing older, and a run that resumes after a reload has no memory but the persisted state. A
-// program that fails on Asset Hub traps its assets there and never shows on the destination; the
-// run holds until the driver's bound, and the claimer named in the program can recover the
-// assets.
+// slips further fails the program, so nothing less can be a landing. The key must hold less CASH
+// than the XCM took too, which says the XCM executed on People; a deposit from elsewhere alone
+// does not count, and one to the key does not hide it. The exit on the PSM tier, the redeem or
+// the pool sale, is the key's own transaction on Asset Hub, so the key says it ran: past the
+// exit's nonce with its CASH gone. The success screen shows what the destination received: the
+// PSM's exact net, or else the gain measured on the destination (`received`). Nothing is followed
+// through block history: hosts serve the current head and nothing older, and a run that resumes
+// after a reload has no memory but the persisted state. A sale that misses its floor on Asset Hub
+// never shows on the destination: the program deposits what it still holds on the key's own
+// account there, and the key holding that much ends the run (`leftByMiss`).
 //
 // BALANCE-DRIVEN AND RE-ENTRANT: every tick reads the key's CASH and PAS and acts at most once.
-// PAS on the key means the swap happened; the XCM is next; CASH on the key's Asset Hub account
-// means the XCM landed and the redeem is next, signed once at the key's nonce there, which says
-// whether it went out. A reload resumes from the persisted state. A tick that throws is retried
-// on the next tick. Terminal is a transaction rejected at inclusion after the dry run passed,
-// three times over, since each rejection costs a fee and the same transaction will not pass on
-// the fourth try; and, on the PSM tier, the PSM refusing the redeem three times for a reason
-// waiting cannot clear, or once for one no retry can. A PSM short of room is not terminal while
-// the pair still mints: the run waits on Asset Hub, spending nothing, until a mint makes room.
+// PAS on the key means the swap happened; the XCM is next; the XCM's CASH on the key's Asset Hub
+// account means the XCM landed and the redeem is next, signed once at the key's nonce there, which
+// says whether it went out. A reload resumes from the persisted state. A tick that throws is
+// retried on the next tick. Terminal is a transaction rejected at inclusion after the dry run
+// passed, three times over, since each rejection costs a fee and the same transaction will not
+// pass on the fourth try; and, on the PSM tier, the PSM refusing the redeem three times for a
+// reason waiting cannot clear, or once for one no retry can. A PSM short of room is not terminal
+// while the pair still mints: the run waits on Asset Hub, spending nothing, until a mint makes
+// room or the driver ends the wait. Terminal too is CASH that can no longer land the least the
+// withdrawal is held to: it is refused before the swap, the XCM or the exit that would spend it is
+// sent. And so is a sale that missed its floor on Asset Hub, once the finalized head there shows
+// its funds back on the key.
 
 import type { PolkadotSigner } from "polkadot-api";
 import {
@@ -64,6 +69,8 @@ import {
   CommitmentUnfundableError,
   lessHeadroom,
   NeedsSwapError,
+  priceFundableSale,
+  redeemAmountOf,
   saleFloor,
   sizeSwap,
   sizeXcm,
@@ -130,7 +137,7 @@ export const arrivalFloor = (sizing: Pick<XcmSizing, "args" | "landed">, slippag
  *  run passed each time. Something the dry run cannot see differs at inclusion. */
 export class WithdrawRejectedError extends Error {
   constructor(
-    readonly call: TickCall | "sweep" | "pay",
+    readonly call: TickCall | "pay",
     readonly reason: string,
   ) {
     super(`withdrawal given up: ${call} rejected ${MAX_REJECTIONS} times, last: ${reason}`);
@@ -140,18 +147,21 @@ export class WithdrawRejectedError extends Error {
 
 /** Terminal: the PSM refused the redeem for a reason waiting cannot clear: MAX_PSM_REFUSALS
  *  times with the pair paused or short of room with minting stopped, or once with the fee moved
- *  past the frozen `max_fee` or an amount the pallet will not take. The CASH is still on the key
- *  on Asset Hub, and a resume with a fresh count tries again, or the user's switch sells it on
- *  the pool. */
+ *  past the frozen `max_fee` or an amount the pallet will not take; or the pool the user switched
+ *  to would land under the switch's minimum, and the exit is the PSM's again. The CASH is still
+ *  on the key on Asset Hub, and a resume with a fresh count tries again, or the user's switch
+ *  sells it on the pool. */
 export class WithdrawHeldError extends Error {
   constructor(
     readonly reason: string,
-    readonly kind: PsmRefusalKind = "unavailable",
+    readonly kind: PsmRefusalKind | "under-minimum" = "unavailable",
   ) {
     super(
       kind === "will-not-serve"
         ? `withdrawal held: the PSM will not redeem as quoted: ${reason}`
-        : `withdrawal held: the PSM refused the redeem ${MAX_PSM_REFUSALS} times, last: ${reason}`,
+        : kind === "under-minimum"
+          ? `withdrawal held: ${reason}`
+          : `withdrawal held: the PSM refused the redeem ${MAX_PSM_REFUSALS} times, last: ${reason}`,
     );
     this.name = "WithdrawHeldError";
   }
@@ -167,11 +177,14 @@ export interface WithdrawTickState {
   submitted: boolean;
   /** An XCM was signed: set before its broadcast. Only then can an empty key mean it landed. */
   xcmSigned: boolean;
+  /** The CASH that XCM takes off the key: a key that holds less ran it (`xcmRan`). Null while
+   *  none is out, and on a run signed before it was kept, which is read from an empty key. */
+  xcmCashSent: bigint | null;
   /** The People block the XCM was seen in, kept until the finalized chain settles it. Null once
    *  it is final, and while no XCM is out. */
   xcmBlock: number | null;
-  /** That block's hash. Null when the XCM's answer was lost and the empty key alone said it
-   *  landed, in that block or an earlier one. */
+  /** That block's hash. Null when the XCM's answer was lost and the key alone said it landed, in
+   *  that block or an earlier one. */
   xcmHash: string | null;
   /** The arrival was seen. Holds the done while the blocks stand, whatever the destination does
    *  with the funds since; a block that is replaced clears it. */
@@ -187,8 +200,13 @@ export interface WithdrawTickState {
   expectedLanding: bigint | null;
   /** The least the destination must gain for that XCM to count as arrived (`arrivalFloor`);
    *  null on a run submitted before it was kept, which falls back to the landing less the
-   *  slippage. */
+   *  slippage. On the PSM tier, the least CASH the key must hold on Asset Hub for it: what the
+   *  XCM carries past its fee earmark, which lands whole. Null once it was seen. */
   arrivalFloor: bigint | null;
+  /** The native the first hop of that XCM's sale is held to when a second sells it on for a
+   *  stable: what a second hop that misses leaves on the key's Asset Hub account, at the least
+   *  (`leftByMiss`). Null on any other sale. */
+  nativeFloor: bigint | null;
   /** When the first tick saw CASH (ms); null while the payment is still awaited. */
   fundsSeenAt: number | null;
   /** PSM refusals of the redeem waiting cannot clear, the pair's pause or a shortfall of room
@@ -196,10 +214,10 @@ export interface WithdrawTickState {
    *  transport error or another rejection does not count. */
   psmRefusals: number;
   /** Since when the PSM has had no room for the redeem (ms); null while it fits. The driver keeps
-   *  a waiting run off its clock. */
+   *  a waiting run off its clock, and bounds the wait from here. */
   waitingSince: number | null;
   /** Where the PSM tier's CASH leaves the key on Asset Hub: the PSM, or the pool once the user
-   *  chose it from a hold. */
+   *  chose it from a hold, until the pool falls short of the minimum it was chosen for. */
   exit: "psm" | "pool";
   /** Set before the redeem or the pool swap is broadcast; holds the run on its landing. */
   redeemSubmitted: boolean;
@@ -225,6 +243,7 @@ export const freshWithdrawTickState = (): WithdrawTickState => ({
   rejections: 0,
   submitted: false,
   xcmSigned: false,
+  xcmCashSent: null,
   xcmBlock: null,
   xcmHash: null,
   arrived: false,
@@ -232,6 +251,7 @@ export const freshWithdrawTickState = (): WithdrawTickState => ({
   destinationBefore: null,
   expectedLanding: null,
   arrivalFloor: null,
+  nativeFloor: null,
   fundsSeenAt: null,
   psmRefusals: 0,
   waitingSince: null,
@@ -252,7 +272,8 @@ export interface WithdrawTickInput {
   /** The Asset Hub account that receives the funds, 32-byte public key hex: the key itself for a
    *  provider rail, which pays the provider from it afterwards. */
   destinationHex: string;
-  /** The Asset Hub account that may claim a trapped program; defaults to the key. */
+  /** The Asset Hub account a sale that misses its floor leaves its funds on, and that may claim
+   *  what a program traps; defaults to the key. */
   claimerHex?: string;
   assetHubParaId: number;
   peopleParaId: number;
@@ -264,10 +285,13 @@ export interface WithdrawTickInput {
   /** How the CASH moves to Asset Hub, as the chains answered through `chooseCashTransfer`; never
    *  decided here. */
   transfer: CashTransfer;
-  /** The least the sale must land on the destination, for a withdrawal that has promised a
-   *  provider an exact figure out of it. Read before each sizing; a sale whose floor is below it
-   *  is refused with CommitmentUnfundableError and nothing leaves People. On the PSM tier the
-   *  redeem's net is held to it instead, before it leaves the key. */
+  /** The least the withdrawal must land on the destination, in the landing asset: what a sale
+   *  promised its provider out of it, or what a direct withdrawal's user confirmed. Read before
+   *  the fee swap, which may spend all of its cap, and before each sizing: CASH that can no longer
+   *  land it is refused with CommitmentUnfundableError (`priceFundableSale`) and nothing more leaves
+   *  the key on People. On the PSM tier the exit's net is held to it too, before it leaves the key
+   *  on Asset Hub; for the pool exit it is the minimum the user's switch carried, and a pool short
+   *  of it holds the run instead (`exitFromAssetHub`). */
   minLanding?: () => Promise<bigint>;
   tickTimeoutMs: number;
   submitTimeoutMs: number;
@@ -279,19 +303,20 @@ export interface WithdrawTickInput {
   assetHubAnchor: () => Promise<{ hash: string; number: number }>;
   /** The finalized head's number on Asset Hub. */
   readFinalizedNumber: () => Promise<number>;
-  /** The key's CASH and PAS on People, at the best head or the finalized one. Every step reads
-   *  the best head; the finalized one only settles an XCM whose block the chain can no longer
-   *  vouch for. */
+  /** The key's CASH on People and the PAS it can send (`readKeyOnPeople`), at the best head or
+   *  the finalized one. Every step reads the best head; the finalized one only settles an XCM
+   *  whose block the chain can no longer vouch for. */
   readKeyOnPeople: (
     ss58: string,
     at: "best" | "finalized",
   ) => Promise<{ cash: bigint; pas: bigint }>;
-  /** The key's CASH and USDT on Asset Hub, and its nonce there, at the best head or the finalized
-   *  one, for the PSM tier. The finalized one only settles an exit as the XCM's is settled. */
+  /** The key's CASH, USDT and native on Asset Hub, and its nonce there, at the best head or the
+   *  finalized one: for the PSM tier, and for a sale that missed its floor. The finalized one only
+   *  settles an exit as the XCM's is settled, and a miss seen at the best head. */
   readKeyOnAssetHub: (
     hex: string,
     at: "best" | "finalized",
-  ) => Promise<{ cash: bigint; usdt: bigint; nonce: number }>;
+  ) => Promise<{ cash: bigint; usdt: bigint; native: bigint; nonce: number }>;
   /** The destination's balance in the landing asset on Asset Hub at the best head
    *  (`readDestinationBalance`). */
   readDestinationOnAssetHub: (destinationHex: string) => Promise<bigint>;
@@ -309,6 +334,9 @@ export interface WithdrawTickOutcome {
   /** The PSM has no room for the redeem: nothing was submitted, and the next tick reads again. */
   waiting?: boolean;
 }
+
+const xcmRan = (state: WithdrawTickState, cash: bigint): boolean =>
+  state.xcmCashSent === null ? cash === 0n : cash < state.xcmCashSent;
 
 /**
  * Whether the finalized chain can vouch for the block a transaction was seen in: "final" when it
@@ -330,9 +358,9 @@ async function vouch(
  * The XCM is in a best block People may yet replace, so its finalized chain has the last word once
  * it is past that block. The block stands: the XCM is final and the block is let go. Otherwise the
  * XCM usually landed in the block that took its place, and the key says so, as the top up's deposit
- * does: the XCM takes all the CASH, so a key empty at the finalized head means it is final. Empty
- * only at the best head, it landed later, and is watched again from there. Holding CASH at both,
- * it never landed: the latch is released and the tick sends again what the key holds.
+ * does: only the XCM takes its CASH, so a key short of it at the finalized head means it is final.
+ * Short of it only at the best head, it landed later, and is watched again from there. Holding it
+ * at both, it never landed: the latch is released and the tick sends again what the key holds.
  */
 async function settleXcm(input: WithdrawTickInput, state: WithdrawTickState): Promise<void> {
   const block = state.xcmBlock;
@@ -351,8 +379,8 @@ async function settleXcm(input: WithdrawTickInput, state: WithdrawTickState): Pr
   if (said === "final") return letGo();
   const read = (at: "best" | "finalized") =>
     bounded(input.readKeyOnPeople(input.key.address, at), input.tickTimeoutMs, `key read (${at})`);
-  if ((await read("finalized")).cash === 0n) return letGo();
-  if ((await read("best")).cash === 0n) {
+  if (xcmRan(state, (await read("finalized")).cash)) return letGo();
+  if (xcmRan(state, (await read("best")).cash)) {
     state.xcmBlock = await bounded(
       input.peopleApi.query.System.Number.getValue(AT_BEST),
       input.tickTimeoutMs,
@@ -366,6 +394,40 @@ async function settleXcm(input: WithdrawTickInput, state: WithdrawTickState): Pr
   state.arrived = false;
   state.received = null;
 }
+
+/** The key's own account on Asset Hub, read at one head. */
+const keyOnAssetHub = (input: WithdrawTickInput, at: "best" | "finalized") =>
+  bounded(
+    input.readKeyOnAssetHub(input.key.publicKeyHex, at),
+    input.tickTimeoutMs,
+    `key read on Asset Hub (${at})`,
+  );
+
+/**
+ * Whether the key's Asset Hub account, read at one head, holds what the program leaves on it when
+ * a hop of the sale misses its floor: all the CASH that travelled past the fee earmark when the
+ * first did, or the native the first bought, at least its floor, when a stable's second did. Both
+ * are figures the XCM itself fixed, each close to all the withdrawal is worth, so nothing less
+ * that anyone sends the key is taken for a miss.
+ */
+const leftByMiss = (state: WithdrawTickState, onKey: { cash: bigint; native: bigint }): boolean =>
+  (state.xcmCashSent !== null && onKey.cash >= redeemAmountOf(state.xcmCashSent)) ||
+  (state.nativeFloor !== null && onKey.native >= state.nativeFloor);
+
+/**
+ * Whether the sale missed its floor on Asset Hub for good. Seen at the best head, the finalized
+ * one has the last word, as it has on a block: the run ends on a miss, and a block the chain
+ * replaces may yet run the sale.
+ */
+const saleMissed = async (input: WithdrawTickInput, state: WithdrawTickState): Promise<boolean> =>
+  leftByMiss(state, await keyOnAssetHub(input, "best")) &&
+  leftByMiss(state, await keyOnAssetHub(input, "finalized"));
+
+/** The least the withdrawal must land, read now; undefined for one held to none. */
+const readMinLanding = (input: WithdrawTickInput): Promise<bigint | undefined> =>
+  input.minLanding === undefined
+    ? Promise.resolve(undefined)
+    : bounded(input.minLanding(), input.tickTimeoutMs, "minimum landing read");
 
 /** Counts a rejection at inclusion, and gives the run up at MAX_REJECTIONS. */
 function rejected(state: WithdrawTickState, call: TickCall, reason: string): never {
@@ -406,14 +468,20 @@ export async function withdrawTickOnce(
       input.tickTimeoutMs,
       "destination balance read",
     );
-    // Two signals: the key holds no CASH, which only the XCM takes in full, so it executed on
-    // People; and the destination gained at least what a successful sale can land. Either alone
-    // is not an arrival.
-    const cashGone = balances.cash === 0n;
+    // Two signals: the key holds less CASH than the XCM took, which only the XCM takes, so it
+    // executed on People; and the destination gained at least what a successful sale can land.
+    // Either alone is not an arrival.
+    const cashGone = xcmRan(state, balances.cash);
     const gained = destination - state.destinationBefore;
-    const landed =
-      gained >= (state.arrivalFloor ?? landingFloor(state.expectedLanding, input.slippagePct));
-    if (!cashGone || !landed) return { step: "await-arrival", balances, submitted: false };
+    const floor = state.arrivalFloor ?? landingFloor(state.expectedLanding, input.slippagePct);
+    if (!cashGone || gained < floor) {
+      // The sale missed its floor and landed nothing: the withdrawal is over, and what the
+      // program left on the key goes home from there.
+      if (cashGone && (await saleMissed(input, state))) {
+        throw new CommitmentUnfundableError(0n, floor);
+      }
+      return { step: "await-arrival", balances, submitted: false };
+    }
     // What the sale delivered at the market's price, not what its dry run expected. A gain past
     // what the sale can land holds someone else's deposit too, so the dry run's figure stands in.
     state.arrived = true;
@@ -424,30 +492,27 @@ export async function withdrawTickOnce(
     return { step: "done", balances, submitted: false };
   }
 
-  if (balances.cash === 0n) {
-    // Only the XCM empties the key of both assets. Seen CASH, an XCM signed, and now nothing: the
-    // XCM landed and its answer was lost. The baseline taken before the submit still measures
-    // the arrival. With no XCM signed, an empty key is a best block that dropped the payment, and
-    // the run waits for it to come back.
-    if (
-      balances.pas === 0n &&
-      state.fundsSeenAt !== null &&
-      state.attempts > 0 &&
-      state.xcmSigned
-    ) {
-      // The XCM is in the latest block or an earlier one, with no hash known: the key at the
-      // finalized head settles it once that head is there (`settleXcm`).
-      state.xcmBlock = await bounded(
-        input.peopleApi.query.System.Number.getValue(AT_BEST),
-        input.tickTimeoutMs,
-        "block number read",
-      );
-      state.xcmHash = null;
-      state.submitted = true;
-      return { step: "await-arrival", balances, submitted: false };
-    }
-    return { step: "await-cash", balances, submitted: false };
+  // Only the XCM takes its CASH off the key. Seen CASH, an XCM signed, and now less than it took:
+  // the XCM landed and its answer was lost. The baseline taken before the submit still measures
+  // the arrival. With no XCM signed, an empty key is a best block that dropped the payment, and
+  // the run waits for it to come back.
+  const answerLost =
+    state.xcmCashSent === null
+      ? balances.cash === 0n && state.fundsSeenAt !== null && state.attempts > 0 && state.xcmSigned
+      : balances.cash < state.xcmCashSent;
+  if (answerLost) {
+    // The XCM is in the latest block or an earlier one, with no hash known: the key at the
+    // finalized head settles it once that head is there (`settleXcm`).
+    state.xcmBlock = await bounded(
+      input.peopleApi.query.System.Number.getValue(AT_BEST),
+      input.tickTimeoutMs,
+      "block number read",
+    );
+    state.xcmHash = null;
+    state.submitted = true;
+    return { step: "await-arrival", balances, submitted: false };
   }
+  if (balances.cash === 0n) return { step: "await-cash", balances, submitted: false };
   if (state.fundsSeenAt === null) state.fundsSeenAt = input.now();
 
   // The swap pays in CASH; the XCM pays in PAS. Both pass People's signed extension.
@@ -462,11 +527,7 @@ export async function withdrawTickOnce(
   const needsSwap = balances.pas === 0n;
   if (!needsSwap) {
     try {
-      // The PSM tier holds its redeem to the promised floor instead, on Asset Hub.
-      const minLanding =
-        input.minLanding === undefined || input.sale.tier === "psm"
-          ? undefined
-          : await bounded(input.minLanding(), input.tickTimeoutMs, "payment floor read");
+      const minLanding = await readMinLanding(input);
       const sizing = await bounded(
         sizeXcm({
           peopleApi: input.peopleApi,
@@ -481,7 +542,7 @@ export async function withdrawTickOnce(
           sale: input.sale,
           slippagePct: input.slippagePct,
           transfer: input.transfer,
-          ...(minLanding === undefined ? {} : { minLanding }),
+          minLanding,
         }),
         input.tickTimeoutMs,
         "withdrawal sizing",
@@ -490,7 +551,9 @@ export async function withdrawTickOnce(
       // Read before the submit, so what the XCM adds is measured from what was there. Set before
       // the driver persists, so a submit whose answer is lost keeps its baseline. The PSM tier
       // lands on the key and takes its baseline at the redeem.
-      if (input.sale.tier !== "psm") {
+      if (input.sale.tier === "psm") {
+        state.arrivalFloor = sizing.args.cashToSend - sizing.args.remoteFeesCash;
+      } else {
         state.destinationBefore = await bounded(
           input.readDestinationOnAssetHub(input.destinationHex),
           input.tickTimeoutMs,
@@ -498,8 +561,12 @@ export async function withdrawTickOnce(
         );
         state.expectedLanding = sizing.landed;
         state.arrivalFloor = arrivalFloor(sizing, input.slippagePct);
+        const { sale } = sizing.args;
+        state.nativeFloor =
+          sale.tier === "pool" && sale.external !== undefined ? sale.minNativeOut : null;
       }
       state.xcmSigned = true;
+      state.xcmCashSent = sizing.args.cashToSend;
       state.arrived = false;
       state.received = null;
       await input.onBeforeSubmit?.("withdraw");
@@ -545,6 +612,23 @@ export async function withdrawTickOnce(
     input.tickTimeoutMs,
     "swap sizing",
   );
+  // The swap may spend all of its cap: what that leaves must still land the least the withdrawal
+  // is held to, or the swap is not made.
+  const minLanding = await readMinLanding(input);
+  if (minLanding !== undefined) {
+    await bounded(
+      priceFundableSale({
+        assetHubApi: input.assetHubApi,
+        route: input.sale,
+        cashOnKey: balances.cash - swap.cashInMax,
+        slippagePct: input.slippagePct,
+        minLanding,
+      }),
+      input.tickTimeoutMs,
+      "sale pricing",
+    );
+  }
+  state.xcmCashSent = null;
   await input.onBeforeSubmit?.("swap");
   state.attempts += 1;
   const res = await includedInBlock(
@@ -607,14 +691,8 @@ async function settleExitBlock(
     return true;
   };
   if (said === "final") return letGo();
-  const read = (at: "best" | "finalized") =>
-    bounded(
-      input.readKeyOnAssetHub(input.key.publicKeyHex, at),
-      input.tickTimeoutMs,
-      `key read on Asset Hub (${at})`,
-    );
-  if (exitRan(state, await read("finalized"))) return letGo();
-  if (exitRan(state, await read("best"))) {
+  if (exitRan(state, await keyOnAssetHub(input, "finalized"))) return letGo();
+  if (exitRan(state, await keyOnAssetHub(input, "best"))) {
     await watchExitFromBest(input, state);
     return false;
   }
@@ -701,11 +779,12 @@ async function settleExit(
 }
 
 /**
- * The PSM tier once its XCM has left People: waits for the CASH to show on the key's Asset Hub
- * account, then redeems it through the PSM, or sells it on the pool when the user chose that,
- * and reads the stable's arrival. The exit is signed once at the key's nonce, under a mortality:
- * the CASH stays on the key until the exit takes it, so a lost answer is settled from the nonce
- * and the key's CASH, and nothing is sized or sent again while that exit can still land.
+ * The PSM tier once its XCM has left People: waits for the XCM's CASH to show on the key's Asset
+ * Hub account, so CASH from elsewhere is not taken for it, then redeems it through the PSM, or
+ * sells it on the pool when the user chose that, and reads the stable's arrival. The exit is
+ * signed once at the key's nonce, under a mortality: the CASH stays on the key until the exit
+ * takes it, so a lost answer is settled from the nonce and the key's CASH, and nothing is sized
+ * or sent again while that exit can still land.
  */
 async function exitFromAssetHub(
   input: WithdrawTickInput,
@@ -722,9 +801,11 @@ async function exitFromAssetHub(
   const exitFinal = await settleExitBlock(input, state);
   // The stable was seen landed and the blocks stand: done, whatever became of it since.
   if (state.arrived) return { step: "done", balances, submitted: false };
-  if (!state.redeemSubmitted && onKey.cash === 0n) {
+  const short = state.arrivalFloor === null ? onKey.cash === 0n : onKey.cash < state.arrivalFloor;
+  if (!state.redeemSubmitted && short) {
     return { step: "await-arrival", balances, submitted: false };
   }
+  state.arrivalFloor = null;
   // A provider rail lands on the key itself and pays the provider from there, so the stable
   // stays where the redeem puts it.
   const toSelf = input.destinationHex === key.publicKeyHex;
@@ -754,8 +835,11 @@ async function exitFromAssetHub(
     "redeem floors read",
   );
 
+  // A redeem the chain refuses for capacity after this tick read room for it is the same wait:
+  // it keeps its start.
+  const waitingSince = state.waitingSince;
   const waiting = (): WithdrawTickOutcome => {
-    state.waitingSince ??= input.now();
+    state.waitingSince = waitingSince ?? input.now();
     return { step: "redeem", balances, submitted: false, waiting: true };
   };
   const call: TickCall = state.exit === "psm" ? "redeem" : "pool-exit";
@@ -798,10 +882,10 @@ async function exitFromAssetHub(
   if (state.exit === "psm") {
     const sized = sizeRedeem(onKey.cash, feeCash, route, floors);
     // The PSM redeems only against the pair's debt. Short of the net, the run waits where it is,
-    // with nothing spent and without bound, since room comes back with every mint; but only
-    // while the pair still mints. The route admits a redeem with minting stopped, and then no
-    // mint will ever make room, so the shortfall is refused as the pair's pause is: counted,
-    // and held at MAX_PSM_REFUSALS, the run back on the driver's clock.
+    // with nothing spent and for as long as the driver lets it, since room comes back with every
+    // mint; but only while the pair still mints. The route admits a redeem with minting stopped,
+    // and then no mint will ever make room, so the shortfall is refused as the pair's pause is:
+    // counted, and held at MAX_PSM_REFUSALS, the run back on the driver's clock.
     const capacity = await bounded(
       readRedeemCapacity(assetHubApi, route.external),
       input.tickTimeoutMs,
@@ -836,10 +920,17 @@ async function exitFromAssetHub(
     exit = buildPoolExit(assetHubApi, { route, cashIn, minOut: net, deliverTo });
   }
   state.waitingSince = null;
-  // A withdrawal that promised a provider an exact figure needs the exit to pay it.
-  if (input.minLanding !== undefined) {
-    const minLanding = await bounded(input.minLanding(), input.tickTimeoutMs, "payment floor read");
-    if (net < minLanding) throw new CommitmentUnfundableError(net, minLanding);
+  // The exit pays the stable: its net is what the withdrawal lands.
+  const minLanding = await readMinLanding(input);
+  if (minLanding !== undefined && net < minLanding) {
+    if (state.exit === "psm") throw new CommitmentUnfundableError(net, minLanding);
+    // The pool was the user's choice from a hold, for a figure it no longer lands: nothing is
+    // sold, the exit is the PSM's again and the run is back on that hold.
+    state.exit = "psm";
+    throw new WithdrawHeldError(
+      `the pool would land ${net}, below the ${minLanding} it is held to`,
+      "under-minimum",
+    );
   }
   try {
     await bounded(

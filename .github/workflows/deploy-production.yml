@@ -1,9 +1,17 @@
-name: Deploy (production)
+name: Build (production)
 
-# PCF production: a dispatch on `production` builds and publishes getcash behind the `production`
-# environment approval, then tags the deployed commit `production/<YYYY-MM-DD>.<n>`. A dispatch on
-# a `production/*` tag redeploys that tag (rollback). Any other ref is refused.
-# The target name and network come from the environment variables DEPLOY_DOMAIN and DEPLOY_ENV.
+# PCF production: a dispatch on `production` builds getcash for Polkadot, packs the site and its
+# icon as CAR files, and, behind the `production` environment approval, hands them with a build
+# record to a private bucket, then tags the built commit `production/<YYYY-MM-DD>.<n>`.
+#
+# Publishing is no longer part of this workflow. The build is reproducible: the same commit gives
+# the same CIDs, which is how a published CID is traced back to the reviewed commit.
+#
+# Only the hand-off job can mint a cloud token, and it runs no build code: pinned actions and the
+# upload helper. The build passes it the CARs as a short-lived Actions artifact; the fork is public,
+# so anyone signed in to GitHub can download them, which gives away nothing the public repository
+# does not (they rebuild from the tagged commit). The hand-off checks them against the build job's
+# hashes before uploading.
 
 on:
   workflow_dispatch:
@@ -11,91 +19,331 @@ on:
 permissions:
   contents: read
 
-# Deploys write on-chain records. They queue and are never cancelled mid-flight.
 concurrency:
   group: deploy-production
   cancel-in-progress: false
 
 jobs:
-  ref:
-    name: Require a production ref
-    runs-on: ubuntu-latest
-    steps:
-      - run: |
-          case "$GITHUB_REF" in
-            refs/heads/production | refs/tags/production/*) ;;
-            *)
-              echo "::error::production deploys run only when dispatched on the production branch or a production/* tag"
-              exit 1
-              ;;
-          esac
-
-  deploy:
-    needs: ref
-    name: getcash (production)
-    runs-on: ubuntu-latest
-    environment: production
+  build:
+    name: Build getcash for Polkadot
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     permissions:
       contents: read
+    outputs:
+      app: ${{ steps.pack.outputs.app }}
+      worker: ${{ steps.pack.outputs.worker }}
+      icon: ${{ steps.pack.outputs.icon }}
+      app-car: ${{ steps.record.outputs.app-car }}
+      icon-car: ${{ steps.record.outputs.icon-car }}
+      build-json: ${{ steps.record.outputs.build-json }}
     steps:
       - name: Check required variables
         env:
-          DEPLOY_DOMAIN: ${{ vars.DEPLOY_DOMAIN }}
-          DEPLOY_ENV: ${{ vars.DEPLOY_ENV }}
+          DOMAIN: ${{ vars.PRODUCTION_DOMAIN }}
+          MELD_BASE_URL: ${{ vars.PRODUCTION_MELD_BASE_URL }}
         run: |
-          missing=""
-          [ -n "$DEPLOY_DOMAIN" ] || missing="$missing DEPLOY_DOMAIN"
-          [ -n "$DEPLOY_ENV" ] || missing="$missing DEPLOY_ENV"
-          if [ -n "$missing" ]; then
-            echo "::error::Set these variables on the production environment:$missing"
+          # The domain is also the product id the adapter vets and the Host derives each user's
+          # keys from, so it is checked for shape here rather than trusted.
+          if ! [[ "$DOMAIN" =~ ^[a-z0-9]([a-z0-9-]{1,61}[a-z0-9])?\.dot$ ]]; then
+            echo "::error::Set the repository variable PRODUCTION_DOMAIN to the product's DotNS name (<label>.dot)"
+            exit 1
+          fi
+          if ! [[ "$MELD_BASE_URL" =~ ^https://[a-z0-9.-]+$ ]]; then
+            echo "::error::Set the repository variable PRODUCTION_MELD_BASE_URL to the adapter's https origin, without a path"
             exit 1
           fi
 
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
 
       - name: Refuse a test network build
         run: |
-          if ! jq -e '.testnet == false' packages/core/src/network.json > /dev/null; then
-            echo "::error::packages/core/src/network.json describes a test network; a production deploy needs the production chain facts"
+          if ! jq -e '.testnet == false' networks/polkadot/packages/core/src/network.json > /dev/null; then
+            echo "::error::networks/polkadot/packages/core/src/network.json describes a test network; a production build needs the production chain facts"
             exit 1
           fi
 
-      # Build and deploy share one job, so nothing is built before the environment approval.
       - uses: ./.github/actions/build-site
         with:
-          chainflip-broker-api-key: ${{ secrets.VITE_CHAINFLIP_BROKER_API_KEY }}
-          meld-base-url: ${{ secrets.VITE_MELD_BASE_URL }}
-          # The Host's id for getcash is its domain, the name the deploy step publishes.
-          meld-product-id: ${{ vars.DEPLOY_DOMAIN }}
+          # An exact version, so that a rebuild of the tagged commit uses the same toolchain.
+          node-version: "22.23.5"
+          dependency-cache: "false"
+          artifact-name: ""
+          chain-overlay: networks/polkadot
+          meld-base-url: ${{ vars.PRODUCTION_MELD_BASE_URL }}
+          # The Host's id for getcash is its domain, the name pointed at this build.
+          meld-product-id: ${{ vars.PRODUCTION_DOMAIN }}
           adapter-auth: personhood
-          offramp-lanes: ${{ vars.VITE_OFFRAMP_LANES }}
 
-      # The manifest and worker record come from bulletin-deploy.config.ts in the checkout.
-      - uses: ./.github/actions/deploy-site
-        with:
-          domain: ${{ vars.DEPLOY_DOMAIN }}
-          env: ${{ vars.DEPLOY_ENV }}
-          mnemonic: ${{ secrets.MNEMONIC }}
+      # build-site takes the version as an input; refuse a build that ran on any other.
+      - name: Check the Node.js version
+        run: |
+          if [ "$(node --version)" != v22.23.5 ]; then
+            echo "::error::built with Node.js $(node --version), not v22.23.5"
+            exit 1
+          fi
 
-  tag:
-    needs: deploy
-    if: github.ref == 'refs/heads/production'
-    name: Tag the deployed commit
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v6
-
-      - name: Tag the deployed commit
+      - name: Check the bundle
+        env:
+          DOMAIN: ${{ vars.PRODUCTION_DOMAIN }}
+          MELD_BASE_URL: ${{ vars.PRODUCTION_MELD_BASE_URL }}
         run: |
           set -euo pipefail
+          out=.output/public
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          [ -s "$out/index.html" ] && [ -s "$out/worker/index.js" ] || fail "no index.html or worker/index.js"
+          network=networks/polkadot/packages/core/src/network.json
+          committed=$(git show HEAD:packages/core/src/network.json)
+          asset_hub=$(jq -r .assetHub.genesis "$network")
+          people=$(jq -r .people.genesis "$network")
+          committed_asset_hub=$(jq -r .assetHub.genesis <<< "$committed")
+          committed_people=$(jq -r .people.genesis <<< "$committed")
+          for hash in "$asset_hub" "$people" "$committed_asset_hub" "$committed_people"; do
+            [[ "$hash" =~ ^0x[0-9a-f]{64}$ ]] || fail "not a genesis hash: $hash"
+          done
+          for value in "$asset_hub" "$people" "$DOMAIN" "$MELD_BASE_URL"; do
+            grep -rqF -- "$value" "$out" || fail "the bundle does not carry $value"
+          done
+          # The committed (test network) facts must not survive the overlay.
+          for value in "$committed_asset_hub" "$committed_people"; do
+            if grep -rlF -- "$value" "$out"; then
+              fail "the files above still name the committed network's genesis $value"
+            fi
+          done
+          # What makes the build reproducible must have held: no timestamped app manifest, and in
+          # every page exactly one Nuxt payload whose prerender stamp is pinned. The payload is
+          # devalue's flat array: `prerenderedAt` holds the index of the value, not the value.
+          [ ! -e "$out/_nuxt/builds" ] || fail "_nuxt/builds exists; the app manifest carries the build time"
+          while IFS= read -r -d '' page; do
+            [ "$(grep -o 'data-nuxt-data=' "$page" | wc -l)" = 1 ] || fail "$page does not hold exactly one Nuxt payload"
+            perl -0777 -ne 'print $1 if m{<script\b[^>]*\bdata-nuxt-data=[^>]*>(.*?)</script>}s' "$page" |
+              jq -e '.[.[0].prerenderedAt] == 1' > /dev/null || fail "$page: the prerender stamp is not pinned"
+          done < <(find "$out" -type f -name '*.html' -print0)
+          # The Host's CAR reader has no HAMT support; Kubo shards a directory only past 256 KiB of links.
+          largest=$(find "$out" -type d -exec sh -c 'ls -1A "$1" | wc -l' _ {} \; | sort -n | tail -1)
+          [ "$largest" -lt 1500 ] || fail "a directory has $largest entries; Kubo may shard it"
+
+      # The CIDs are fixed here, with every import setting explicit so that Kubo's defaults cannot
+      # change them. Each block of the CARs is one Bulletin object, stored as it is, so the names and
+      # whatever stores the objects again later see exactly these CIDs.
+      - name: Pack the site and the icon as CAR files
+        id: pack
+        env:
+          KUBO_URL: https://github.com/ipfs/kubo/releases/download/v0.40.1/kubo_v0.40.1_linux-amd64.tar.gz
+          KUBO_SHA256: a72be75a9dd1307d628b1cb64e5f9640da2187da111993417176b99f71ac9c1a
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/pack"
+          mkdir -p "$work/kubo" handoff
+          curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 -o "$work/kubo.tar.gz" "$KUBO_URL"
+          echo "$KUBO_SHA256  $work/kubo.tar.gz" | sha256sum --check --quiet
+          tar -xzf "$work/kubo.tar.gz" -C "$work/kubo" --strip-components=1 kubo/ipfs
+          export IPFS_PATH="$work/repo"
+          kubo="$work/kubo/ipfs"
+          "$kubo" init --empty-repo --profile=test > /dev/null
+          add=(--offline add --quieter --pin=false --cid-version=1 --raw-leaves --chunker=size-262144 --hash=sha2-256)
+          app=$("$kubo" "${add[@]}" --recursive --hidden .output/public)
+          worker=$("$kubo" --offline resolve -r "/ipfs/$app/worker" | sed 's|^/ipfs/||')
+          icon=$("$kubo" "${add[@]}" brand/icon.png)
+          for cid in "$app" "$worker" "$icon"; do
+            [[ "$cid" =~ ^baf[a-z2-7]{50,}$ ]] || { echo "::error::not a CIDv1: $cid"; exit 1; }
+          done
+          "$kubo" --offline dag export "$app" > handoff/app.car
+          "$kubo" --offline dag export "$icon" > handoff/icon.car
+          # Every object a store handles: one per block, none larger than Bulletin's
+          # MaxTransactionSize.
+          {
+            echo "$app"
+            "$kubo" --offline refs --recursive --unique "$app"
+            echo "$icon"
+            "$kubo" --offline refs --recursive --unique "$icon"
+          } | sort -u | while read -r cid; do
+            "$kubo" --offline block get "$cid" > "$work/block"
+            size=$(stat -c %s "$work/block")
+            [ "$size" -le 2097152 ] || { echo "::error::block $cid has $size bytes, more than Bulletin stores"; exit 1; }
+            jq -nc --arg cid "$cid" --argjson size "$size" --arg sha256 "$(sha256sum < "$work/block" | cut -d' ' -f1)" \
+              '{cid: $cid, size: $size, sha256: $sha256}'
+          done > "$work/objects.jsonl"
+          "$kubo" version --number > "$work/kubo-version"
+          {
+            echo "app=$app"
+            echo "worker=$worker"
+            echo "icon=$icon"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Record the build
+        id: record
+        env:
+          DOMAIN: ${{ vars.PRODUCTION_DOMAIN }}
+          MELD_BASE_URL: ${{ vars.PRODUCTION_MELD_BASE_URL }}
+          APP: ${{ steps.pack.outputs.app }}
+          WORKER: ${{ steps.pack.outputs.worker }}
+          ICON: ${{ steps.pack.outputs.icon }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/pack"
+          # The records the names will carry once this build is published. The release id is the
+          # sha256 of the compact JSON object of `<name>#<record>` to CID with sorted keys, so the
+          # same content always has the same id, whatever run or tag built it.
+          records=$(jq -nc --arg d "$DOMAIN" --arg app "$APP" --arg worker "$WORKER" --arg icon "$ICON" '[
+            {name: $d, record: "contenthash", cid: $app},
+            {name: $d, record: "text:manifest", cid: $icon},
+            {name: ("app." + $d), record: "contenthash", cid: $app},
+            {name: ("worker." + $d), record: "contenthash", cid: $worker}
+          ]')
+          mapping=$(jq -cS 'map({key: "\(.name)#\(.record)", value: .cid}) | from_entries' <<< "$records")
+          release=$(printf '%s' "$mapping" | sha256sum | cut -d' ' -f1)
+          jq -n \
+            --arg commit "$GITHUB_SHA" \
+            --arg run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            --arg actor "$GITHUB_ACTOR" \
+            --arg domain "$DOMAIN" \
+            --arg meld "$MELD_BASE_URL" \
+            --arg node "$(node --version)" --arg pnpm "$(pnpm --version)" --arg kubo "$(cat "$work/kubo-version")" \
+            --arg app_car "$(sha256sum < handoff/app.car | cut -d' ' -f1)" \
+            --arg icon_car "$(sha256sum < handoff/icon.car | cut -d' ' -f1)" \
+            --argjson records "$records" --arg release "$release" \
+            --slurpfile objects "$work/objects.jsonl" \
+            --slurpfile network networks/polkadot/packages/core/src/network.json \
+            '{
+              app: "getcash", environment: "production", release: $release, records: $records,
+              commit: $commit, run: $run, actor: $actor, domain: $domain,
+              build: { meldBaseUrl: $meld, adapterAuth: "personhood", sentry: false,
+                       assetHubGenesis: $network[0].assetHub.genesis, peopleGenesis: $network[0].people.genesis },
+              toolchain: { node: $node, pnpm: $pnpm, kubo: $kubo },
+              sha256: { "app.car": $app_car, "icon.car": $icon_car },
+              objects: $objects
+            }' > handoff/build.json
+          summary=$(jq 'del(.objects) + {objectCount: (.objects | length)}' handoff/build.json)
+          echo "$summary"
+          {
+            echo "app-car=$(sha256sum < handoff/app.car | cut -d' ' -f1)"
+            echo "icon-car=$(sha256sum < handoff/icon.car | cut -d' ' -f1)"
+            echo "build-json=$(sha256sum < handoff/build.json | cut -d' ' -f1)"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### Built ${GITHUB_SHA:0:8}; the hand-off waits for the environment approval"
+            echo '```json'
+            echo "$summary"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: handoff
+          path: handoff/
+          if-no-files-found: error
+          retention-days: 1
+
+  hand-off:
+    needs: build
+    name: Hand the build to the release bucket
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: production
+    permissions:
+      contents: read
+      id-token: write # exchanged through Workload Identity Federation for the upload
+    steps:
+      # First, before anything can mint a token: a production hand-off comes only from the
+      # production branch, on a first attempt.
+      - name: Require the production branch, first attempt
+        run: |
+          if [ "$GITHUB_REF" != refs/heads/production ]; then
+            echo "::error::production builds are handed off only when dispatched on the production branch"
+            exit 1
+          fi
+          if [ "$GITHUB_RUN_ATTEMPT" != 1 ]; then
+            echo "::error::a re-run keeps its original commit; dispatch a new build instead"
+            exit 1
+          fi
+
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: handoff
+          path: handoff
+
+      - name: Check the artifact against the build
+        env:
+          APP_CAR: ${{ needs.build.outputs.app-car }}
+          ICON_CAR: ${{ needs.build.outputs.icon-car }}
+          BUILD_JSON: ${{ needs.build.outputs.build-json }}
+        run: |
+          set -euo pipefail
+          files=$(find handoff -type f | sort)
+          if [ "$files" != "$(printf '%s\n' handoff/app.car handoff/build.json handoff/icon.car)" ]; then
+            echo "::error::the artifact must hold exactly app.car, build.json and icon.car"
+            exit 1
+          fi
+          printf '%s  %s\n' "$APP_CAR" handoff/app.car "$ICON_CAR" handoff/icon.car "$BUILD_JSON" handoff/build.json |
+            sha256sum --check --strict
+
+      # Nothing is exported into the job's environment; only the next step gets the credentials
+      # file, and removes it when done.
+      - name: Authenticate for the hand-off
+        id: auth
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ secrets.GETCASH_BUILD_WORKLOAD_IDENTITY_PROVIDER }}
+          export_environment_variables: false
+
+      - name: Hand the build to the release bucket
+        env:
+          BUCKET: ${{ secrets.GETCASH_BUILD_BUCKET }}
+          CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE: ${{ steps.auth.outputs.credentials_file_path }}
+          CLOUDSDK_CORE_DISABLE_PROMPTS: "1"
+        run: |
+          set -euo pipefail
+          trap 'rm -f -- "$CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE"' EXIT
+          prefix="staging/getcash/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          # build.json last: its presence says the CARs it describes are complete.
+          for f in app.car icon.car build.json; do
+            .github/scripts/gcs-create-object.sh "$BUCKET" "$prefix/$f" "handoff/$f"
+          done
+          {
+            echo "### Handed to the release bucket"
+            echo "Commit $GITHUB_SHA, under \`$prefix/\`."
+            echo "Nothing was published: no Bulletin store, no DotNS change."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  tag:
+    needs: [build, hand-off]
+    name: Tag the built commit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write # pushes the tag, with the credentials checkout keeps
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Tag the built commit
+        env:
+          APP: ${{ needs.build.outputs.app }}
+          WORKER: ${{ needs.build.outputs.worker }}
+          ICON: ${{ needs.build.outputs.icon }}
+        run: |
+          set -euo pipefail
+          for cid in "$APP" "$WORKER" "$ICON"; do
+            [[ "$cid" =~ ^baf[a-z2-7]{50,}$ ]] || { echo "::error::not a CIDv1: $cid"; exit 1; }
+          done
           DATE=$(date -u +%Y-%m-%d)
           LAST=$(git ls-remote --tags origin "refs/tags/production/${DATE}.*" \
             | sed -n "s#.*refs/tags/production/${DATE}\.\([0-9]*\)\$#\1#p" | sort -n | tail -1)
           TAG="production/${DATE}.$(( ${LAST:-0} + 1 ))"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -a "$TAG" "$GITHUB_SHA" -m "getcash production deploy, run ${GITHUB_RUN_ID}"
+          msg=$(printf 'getcash production build, run %s\n\napp %s\nworker %s\nicon %s\n' \
+            "$GITHUB_RUN_ID" "$APP" "$WORKER" "$ICON")
+          git tag -a "$TAG" "$GITHUB_SHA" -m "$msg"
           git push origin "refs/tags/$TAG"
           echo "### Tagged \`$TAG\` at ${GITHUB_SHA:0:8}" >> "$GITHUB_STEP_SUMMARY"

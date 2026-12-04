@@ -2,23 +2,34 @@
 // on every tier, pool discovery, the quote headroom, the deposit sizing, the dispatch-error
 // decoder, and the manual rail.
 
+import { isDeepStrictEqual } from "node:util";
 import { TOKENS } from "@getsome/core";
 import { AccountId, InvalidTxError, type PolkadotClient } from "polkadot-api";
 import { describe, expect, it } from "vitest";
 import { describeDispatchError } from "./dispatch-error";
 import { createManualRail } from "./manual-rail";
-import { destinationEarmark, estimateDestinationFeeCash, withFeeMargin } from "./funding-program";
+import {
+  destinationEarmark,
+  estimateDestinationFeeCash,
+  pricedAfterSpend,
+  withFeeMargin,
+} from "./funding-program";
 import {
   decideStep,
   DEFAULT_SLIPPAGE_PCT,
+  directSlippagePct,
   discoverPool,
   exchangeFloor,
   freshTickState,
   FundingHeldError,
+  FundingPriceError,
   FundingShortfallError,
   FundingTrappedError,
   isConverted,
+  keepAliveNative,
+  leftToConvert,
   sentAmountOf,
+  DEPOSIT_GONE_AFTER_MS,
   MAX_PROGRAM_REJECTIONS,
   MAX_PSM_REFUSALS,
   psmDepositNeeded,
@@ -27,6 +38,7 @@ import {
   sizeNativeBudget,
   stableDepositNeeded,
   tickOnce,
+  withHeadroom,
   type ConversionFact,
   type FundingStep,
   type TickOnceInput,
@@ -56,6 +68,7 @@ const OVERHEAD = DISPATCH + PAYFEES;
 const KEEP = OVERHEAD;
 /** An over-funded burner. */
 const FUND = QUOTED + MAX_IN + KEEP;
+const EXISTENTIAL_DEPOSIT = 100_000n;
 const EARMARK = destinationEarmark(BUY, BUFFER);
 const SIGN_OPTIONS = { at: "0xbest" };
 const ASSET_HUB_PARA = 1500;
@@ -66,6 +79,9 @@ const POOL: ConversionRoute = { tier: "pool" };
 const ROUTE: PsmRoute = { tier: "psm", external: "USDT", feeRate: 5_000 };
 /** The batch's dispatch fee as ChargeAssetTxPayment charges it: the pool's USDT price for DISPATCH. */
 const DISPATCH_USDT = 7_000n;
+/** The margin kept out of the mint for the dispatch fee, left on the burner by a charge at the
+ *  price. */
+const DISPATCH_MARGIN_USDT = withFeeMargin(DISPATCH_USDT) - DISPATCH_USDT;
 /** The scripted runtime's answers for the PSM program's own fees, in USDT. */
 const LOCAL_USDT = 90n;
 const DELIVERY_USDT = 10n;
@@ -77,15 +93,16 @@ const MIN_BALANCE = 70_000n;
 /** Kept out of the mint beside the dispatch fee: the min_balance and the fee allowance. */
 const HELD_BACK = MIN_BALANCE + ALLOWANCE;
 /** The USDT the buyer is asked for: the mint that pays out the target, what stays out of the mint,
- *  and the one cushion over every fee. The cushion is not held back, so it mints as extra CASH
- *  unless the pool has moved against the dispatch fee. */
+ *  and the one cushion over every fee. */
 const PSM_DEPOSIT =
   sizePsmMint(BUY, ROUTE).externalIn +
   MIN_BALANCE +
   withFeeMargin(DISPATCH_USDT + LOCAL_USDT + DELIVERY_USDT);
-/** What lands on People when the pool has not moved: the mint over the whole deposit, less the
- *  destination fee. Above the target by the part of the cushion the fees did not take. */
-const PSM_LANDED = psmMintOut(PSM_DEPOSIT - DISPATCH_USDT - HELD_BACK, ROUTE.feeRate) - BUFFER;
+/** What lands on People: the mint over what the fees and their cushion leave of the deposit, less
+ *  the destination fee. */
+const PSM_LANDED =
+  psmMintOut(PSM_DEPOSIT - DISPATCH_USDT - DISPATCH_MARGIN_USDT - HELD_BACK, ROUTE.feeRate) -
+  BUFFER;
 
 // The stable pool tier: the same target from a USDC deposit, through the USDC/PAS pool and then
 // the PAS/CASH pool, every fee in USDC.
@@ -94,17 +111,25 @@ const STABLE_ROUTE: ConversionRoute = { tier: "pool", external: "USDC" };
 const STABLE_QUOTED = 1_300_000n;
 /** The program's dispatch fee as ChargeAssetTxPayment charges it: the pool's USDC price for DISPATCH. */
 const DISPATCH_STABLE = 7_000n;
+/** The margin kept out of the exchange for the dispatch fee, left on the burner by a charge at
+ *  the price. */
+const DISPATCH_MARGIN_STABLE = withFeeMargin(DISPATCH_STABLE) - DISPATCH_STABLE;
 /** The scripted runtime's answers for the program's own fees, in USDC. */
 const LOCAL_STABLE = 90n;
-const DELIVERY_STABLE = 10n;
+const DELIVERY_QUOTED = 10n;
+/** The stable in the scripted USDC/PAS pool: deep enough that no deposit here moves the price
+ *  by a whole unit of the delivery fee. */
+const STABLE_RESERVE = 1_000_000_000_000n;
+/** The delivery fee the estimate carries: the runtime's quote at the price the program's own
+ *  exchange leaves, rounded up, so one unit more on a pool this deep. */
+const DELIVERY_STABLE = DELIVERY_QUOTED + 1n;
 const FEES_STABLE = LOCAL_STABLE + DELIVERY_STABLE;
 /** The fee allowance the program carries and refunds the unspent part of. */
 const ALLOWANCE_STABLE = withFeeMargin(FEES_STABLE);
 /** Kept out of the exchange beside the dispatch fee: the min_balance and the fee allowance. */
 const HELD_BACK_STABLE = MIN_BALANCE + ALLOWANCE_STABLE;
 /** The gate the worker waits for: the plain two-hop quote, the min_balance and one cushion over
- *  every fee. The cushion is not held back, so it is exchanged too unless the pool has moved
- *  against the dispatch fee. */
+ *  every fee. */
 const STABLE_DEPOSIT =
   STABLE_QUOTED + MIN_BALANCE + withFeeMargin(DISPATCH_STABLE + LOCAL_STABLE + DELIVERY_STABLE);
 
@@ -125,6 +150,13 @@ const UNDERLYING_LOC = {
     ],
   },
 };
+
+/** The pool table as the chain reads it: a pool is found under its exact key and no other. A pool
+ *  reads as its lp token id, which is 0 for the first one. */
+const poolTable = (keys: unknown[]) => ({
+  getValues: async (asked: unknown[][]) =>
+    asked.map(([key]) => (keys.some((held) => isDeepStrictEqual(held, key)) ? 0 : undefined)),
+});
 
 describe("decideStep", () => {
   const targets = { settleAmount: SETTLE, depositNeeded: QUOTED + KEEP };
@@ -155,6 +187,8 @@ const exchangeOf = (args: ExecuteArgs) =>
     want: Fungible[];
     maximal: boolean;
   };
+const withdrawOf = (args: ExecuteArgs) =>
+  (instruction(args, "WithdrawAsset") as Fungible[])[0]!.fun.value;
 type Transfer = { remote_fees: { value: { value: Fungible[] } }; remote_xcm: Instruction[] };
 const transferOf = (args: ExecuteArgs) => instruction(args, "InitiateTransfer") as Transfer;
 
@@ -495,6 +529,10 @@ function scriptedWorld(
      *  10_000 is the rate the deposit was sized at, 10_300 is 3% dearer. */
     priceBps: 10_000n,
     nativeAh: 0n,
+    /** Consumer references on the burner: with any, the runtime keeps the existential deposit. */
+    consumers: 0,
+    /** The same at inclusion, when it differs from what the reads and the dry runs saw. */
+    consumersAtSubmit: undefined as number | undefined,
     underlyingPeople: 0n,
     inFlight: 0n,
     arrivalIn: 0, // best People reads remaining until the in-flight amount credits
@@ -502,6 +540,10 @@ function scriptedWorld(
     debitIn: 0, // AH balance reads remaining until the funding program's debit becomes visible
     /** Debits landed while Asset Hub's finality is held: the finalized block shows them not. */
     unfinalDebit: 0n,
+    /** A deposit in a best block only: the finalized block shows it not. */
+    unfinalCredit: 0n,
+    /** The block each dry run as the burner was asked at, absent for the default. */
+    dryRunsAt: [] as Array<string | undefined>,
     xcmLanded: false, // a SUCCESSFUL send; a rejected submit leaves the run still quoting
     /** What the last landed program took from the burner and sent to People. */
     lastLanding: null as { debit: bigint; arrived: bigint } | null,
@@ -521,9 +563,12 @@ function scriptedWorld(
   /** Underlying `nativeIn` buys at the current price. */
   const underlyingFor = (nativeIn: bigint) =>
     (((nativeIn * BUY) / QUOTED) * 10_000n) / state.priceBps;
+  const mayWithdraw = (withdraw: bigint, fee: bigint, consumers: number) =>
+    consumers === 0 || state.nativeAh - fee - withdraw >= EXISTENTIAL_DEPOSIT;
   // The program as a dry run sees it: at the current price, without the debit, and without the
-  // scripted rejection or the price move at inclusion, which only the real submit meets.
-  const dryRunCall = (args: ExecuteArgs) => {
+  // scripted rejection or the price move at inclusion, which only the real submit meets. A dry
+  // run at a block that does not hold the deposit cannot withdraw it, as on the chain.
+  const dryRunCall = (args: ExecuteArgs, at?: string) => {
     const exchange = exchangeOf(args);
     const give = exchange.give.value[0]!.fun.value;
     const want = exchange.want[0]!.fun.value;
@@ -536,6 +581,10 @@ function scriptedWorld(
       },
     });
     if (opts.assetHubDryRunError) return rejected(3, opts.assetHubDryRunError);
+    if (at !== "best" && state.unfinalCredit > 0n) return rejected(0, "FailedToTransactAsset");
+    if (!mayWithdraw(withdrawOf(args), 0n, state.consumers)) {
+      return rejected(0, "FailedToTransactAsset");
+    }
     const out = underlyingFor(give);
     if (out < want) return rejected(2, "NoDeal");
     return {
@@ -564,7 +613,7 @@ function scriptedWorld(
       const watch: WatchLog = { open: false, finalityReported: false };
       state.txs.push({ call: "swap", args, options, watch });
       const txHash = `0x${state.txs.length.toString(16).padStart(64, "0")}`;
-      const withdraw = (instruction(args, "WithdrawAsset") as Fungible[])[0]!.fun.value;
+      const withdraw = withdrawOf(args);
       const exchange = exchangeOf(args);
       const give = exchange.give.value[0]!.fun.value;
       const want = exchange.want[0]!.fun.value;
@@ -574,6 +623,10 @@ function scriptedWorld(
           rejectLeft -= 1;
           state.nativeAh -= DISPATCH;
           return { ok: false, dispatchError: incomplete(3, "FeesNotMet") };
+        }
+        if (!mayWithdraw(withdraw, DISPATCH, state.consumersAtSubmit ?? state.consumers)) {
+          state.nativeAh -= DISPATCH;
+          return { ok: false, dispatchError: incomplete(0, "FailedToTransactAsset") };
         }
         if (state.priceAtSubmitBps !== undefined) state.priceBps = state.priceAtSubmitBps;
         const out = underlyingFor(give);
@@ -619,7 +672,7 @@ function scriptedWorld(
   const api = {
     query: {
       AssetConversion: {
-        Pools: { getEntries: async () => [{ keyArgs: [[NATIVE_LOC, UNDERLYING_LOC]] }] },
+        Pools: poolTable([[NATIVE_LOC, UNDERLYING_LOC]]),
       },
       System: {
         Number: chain.Number,
@@ -630,12 +683,20 @@ function scriptedWorld(
               state.nativeAh -= state.pendingDebit;
               state.pendingDebit = 0n;
             }
-            const free = state.nativeAh + (options?.at === "finalized" ? state.unfinalDebit : 0n);
-            return { data: { free }, nonce: chain.nonce.latest };
+            const unfinal =
+              options?.at === "finalized" ? state.unfinalDebit - state.unfinalCredit : 0n;
+            const free = state.nativeAh + unfinal;
+            return {
+              nonce: chain.nonce.latest,
+              consumers: state.consumers,
+              providers: free > 0n ? 1 : 0,
+              data: { free, reserved: 0n, frozen: 0n },
+            };
           },
         },
       },
     },
+    constants: { Balances: { ExistentialDeposit: async () => EXISTENTIAL_DEPOSIT } },
     apis: {
       AccountNonceApi: chain.AccountNonceApi,
       AssetConversionApi: {
@@ -650,7 +711,7 @@ function scriptedWorld(
           if (!opts.quoteAfterXcm && state.xcmLanded) {
             throw new Error("quote called after the XCM; should be lazy");
           }
-          return giveLoc === NATIVE_LOC ? nativeFor(out) : (out * BUY) / QUOTED;
+          return isNativeLoc(giveLoc) ? nativeFor(out) : (out * BUY) / QUOTED;
         },
         // What `nativeIn` buys, at the same rate.
         quote_price_exact_tokens_for_tokens: async (_a: unknown, _b: unknown, nativeIn: bigint) =>
@@ -659,8 +720,15 @@ function scriptedWorld(
             : underlyingFor(nativeIn),
       },
       DryRunApi: {
-        dry_run_call: async (_origin: unknown, call: { value: { value: ExecuteArgs } }) =>
-          dryRunCall(call.value.value),
+        dry_run_call: async (
+          _origin: unknown,
+          call: { value: { value: ExecuteArgs } },
+          _version: number,
+          options?: { at?: string },
+        ) => {
+          state.dryRunsAt.push(options?.at);
+          return dryRunCall(call.value.value, options?.at);
+        },
       },
       // The landing shortfall is driven by `remoteFee`, not by these.
       XcmPaymentApi: xcmPaymentApi,
@@ -675,6 +743,7 @@ function scriptedWorld(
   chain.finalize = () => {
     finalizeChain();
     state.unfinalDebit = 0n;
+    state.unfinalCredit = 0n;
   };
   return {
     state,
@@ -859,7 +928,7 @@ function scriptedPsmWorld(
     query: {
       AssetConversion: {
         Pools: {
-          getEntries: async () => {
+          getValues: async () => {
             throw new Error("pool discovery on the psm tier");
           },
         },
@@ -966,6 +1035,8 @@ function scriptedStableWorld(
     arrivalAfterReads?: number;
     /** The most stable the stable pool can price in one exchange. */
     stablePoolDepth?: bigint;
+    /** The stable the stable pool holds, when shallower than STABLE_RESERVE. */
+    stableReserve?: bigint;
     /** The most native the CASH pool can price in one exchange. */
     poolDepth?: bigint;
     /** The stable pool's rate at inclusion, in bps of the sizing rate, when it differs. */
@@ -1117,12 +1188,10 @@ function scriptedStableWorld(
   const api = {
     query: {
       AssetConversion: {
-        Pools: {
-          getEntries: async () => [
-            { keyArgs: [[NATIVE_LOC, UNDERLYING_LOC]] },
-            { keyArgs: [[NATIVE_LOC, token.location]] },
-          ],
-        },
+        Pools: poolTable([
+          [NATIVE_LOC, UNDERLYING_LOC],
+          [NATIVE_LOC, token.location],
+        ]),
       },
       System: {
         Number: chain.Number,
@@ -1176,6 +1245,12 @@ function scriptedStableWorld(
             ? undefined
             : nativeOutFor(amount);
         },
+        get_reserves: async (native: unknown, stable: unknown) => {
+          expect(isNativeLoc(native)).toBe(true);
+          expect(stable).toEqual(token.location);
+          const reserve = opts.stableReserve ?? STABLE_RESERVE;
+          return [reserve * 1_000n, reserve];
+        },
       },
       DryRunApi: {
         dry_run_call: async (_origin: unknown, call: { value: { value: ExecuteArgs } }) =>
@@ -1192,7 +1267,7 @@ function scriptedStableWorld(
           expect(asset).toEqual({ type: "V5", value: token.location });
           return {
             success: true,
-            value: { value: [{ fun: { type: "Fungible", value: DELIVERY_STABLE } }] },
+            value: { value: [{ fun: { type: "Fungible", value: DELIVERY_QUOTED } }] },
           };
         },
       },
@@ -1419,6 +1494,121 @@ describe("tickOnce", () => {
     expect(world.state.txs.map((t) => t.call)).toEqual(["swap"]);
   });
 
+  it("takes the deposit as gone when a fork takes its block before a program went out, and as back when it returns", async () => {
+    // Seen, but the program is refused before it goes out.
+    const world = scriptedWorld({ assetHubDryRunError: "FeesNotMet" });
+    world.state.nativeAh = ASK + KEEP;
+    const state = freshTickState();
+    await expect(drive(world, 1, state)).rejects.toThrow(/not submitted/);
+    expect(state.fundsSeenAt).toBe(2_000);
+
+    // A fork takes the block the deposit was in: the burner is empty, and nothing went out.
+    world.state.nativeAh = 0n;
+    const gone = await drive(world, 1, state, POOL, undefined, { now: () => 5_000 });
+    expect(gone.steps).toEqual(["await-native"]);
+    expect(state).toMatchObject({ fundsSeenAt: null, depositLeftAt: 5_000 });
+
+    // Still gone later: the time it first left stands.
+    await drive(world, 1, state, POOL, undefined, { now: () => 9_000 });
+    expect(state.depositLeftAt).toBe(5_000);
+
+    // Back in a best block: seen again, and no longer gone.
+    world.state.nativeAh = ASK + KEEP;
+    await expect(drive(world, 1, state)).rejects.toThrow(/not submitted/);
+    expect(state).toMatchObject({ fundsSeenAt: 2_000, depositLeftAt: null });
+    expect(world.state.txs).toEqual([]);
+  });
+
+  it("stamps when each read started by what it found, and nothing for a read that fails", async () => {
+    const world = scriptedWorld({ assetHubDryRunError: "FeesNotMet" });
+    world.state.nativeAh = ASK + KEEP;
+    const state = freshTickState();
+    await expect(drive(world, 1, state, POOL, undefined, { now: () => 1_000 })).rejects.toThrow(
+      /not submitted/,
+    );
+    expect(state).toMatchObject({ emptyReadAt: null, heldReadAt: 1_000 });
+    world.state.nativeAh = 0n;
+    await drive(world, 1, state, POOL, undefined, { now: () => 5_000 });
+    expect(state).toMatchObject({ emptyReadAt: 5_000, heldReadAt: 1_000, depositLeftAt: 5_000 });
+
+    // A read that fails stamps nothing.
+    const failing = {
+      now: () => 9_000,
+      readUnderlyingOnPeople: () => Promise.reject(new Error("rpc down")),
+    };
+    await expect(drive(world, 1, state, POOL, undefined, failing)).rejects.toThrow(/rpc down/);
+    expect(state).toMatchObject({ emptyReadAt: 5_000, heldReadAt: 1_000 });
+
+    // Money of any amount, short of the deposit too.
+    world.state.nativeAh = 1n;
+    await drive(world, 1, state, POOL, undefined, { now: () => 13_000 });
+    expect(state).toMatchObject({ emptyReadAt: 5_000, heldReadAt: 13_000 });
+  });
+
+  it("keeps waiting for a deposit that left when a tick reads it back and then fails, so a second fork still counts", async () => {
+    const world = scriptedWorld({ assetHubDryRunError: "FeesNotMet" });
+    world.state.nativeAh = ASK + KEEP;
+    const state = freshTickState();
+    await expect(drive(world, 1, state)).rejects.toThrow(/not submitted/);
+    world.state.nativeAh = 0n;
+    await drive(world, 1, state, POOL, undefined, { now: () => 5_000 });
+    expect(state.depositLeftAt).toBe(5_000);
+
+    // Back in a block; the tick reads it, then the pool quote fails.
+    world.state.nativeAh = ASK + KEEP;
+    const base = (
+      world.client as unknown as { getTypedApi: () => Record<string, never> }
+    ).getTypedApi() as unknown as { apis: { AssetConversionApi: object } };
+    const flaky = {
+      ...base,
+      apis: {
+        ...base.apis,
+        AssetConversionApi: {
+          ...base.apis.AssetConversionApi,
+          quote_price_tokens_for_exact_tokens: () => Promise.reject(new Error("quote timed out")),
+        },
+      },
+    };
+    const failing = { now: () => 9_000, api: flaky as never };
+    await expect(drive(world, 1, state, POOL, undefined, failing)).rejects.toThrow(
+      /quote timed out/,
+    );
+    expect(state.depositLeftAt).toBe(5_000);
+
+    // A second fork drops that block: still the deposit that left, read empty again.
+    world.state.nativeAh = 0n;
+    await drive(world, 1, state, POOL, undefined, { now: () => 13_000 });
+    expect(state).toMatchObject({ depositLeftAt: 5_000, emptyReadAt: 13_000 });
+  });
+
+  it("ends the wait for a deposit that left once any money is on the burner again, short of the gate included", async () => {
+    const world = scriptedWorld({ assetHubDryRunError: "FeesNotMet" });
+    world.state.nativeAh = ASK + KEEP;
+    const state = freshTickState();
+    await expect(drive(world, 1, state)).rejects.toThrow(/not submitted/);
+    world.state.nativeAh = 0n;
+    await drive(world, 1, state, POOL, undefined, { now: () => 5_000 });
+    expect(state.depositLeftAt).toBe(5_000);
+
+    // The buyer sends again, less than the gate: not the deposit, but no longer the one that left.
+    world.state.nativeAh = KEEP + 1n;
+    const short = await drive(world, 1, state, POOL, undefined, { now: () => 9_000 });
+    expect(short.steps).toEqual(["await-native"]);
+    expect(state).toMatchObject({ fundsSeenAt: null, depositLeftAt: null });
+  });
+
+  it("does not take a deposit left short as gone: only an empty burner is a deposit that left", async () => {
+    const world = scriptedWorld({ rejectSubmits: 1 });
+    world.state.nativeAh = ASK + KEEP;
+    const state = freshTickState();
+    await expect(drive(world, 1, state)).rejects.toThrow(/dispatch rejected/);
+    // The rejection took its fee and the pool moved: what is left is short of the program.
+    world.state.priceBps = 10_300n;
+    const short = await drive(world, 2, state);
+    expect(short.steps).toEqual(["await-native", "await-native"]);
+    expect(state).toMatchObject({ fundsSeenAt: 2_000, depositLeftAt: null });
+  });
+
   it("names the failed instruction on a rejection, keeps the deposit native, and retries with fresh estimates", async () => {
     // The runtime refuses the send. The program rolls back whole and the account is only the
     // dispatch fee lighter, so a deposit asked with headroom still clears the gate next tick.
@@ -1468,6 +1658,67 @@ describe("tickOnce", () => {
     expect(state.xcmSubmitted).toBe(true);
     expect(world.state.nativeAh).toBe(0n);
   });
+
+  it("converts a burner the chain will not close, and leaves the existential deposit on it", async () => {
+    const world = scriptedWorld({ arrivalAfterReads: 1 });
+    world.state.nativeAh = MAX_IN + KEEP + EXISTENTIAL_DEPOSIT;
+    world.state.consumers = 1;
+    const run = await drive(world, 3);
+    expect(run.steps).toEqual(["swap", "done"]);
+    expect(run.txs).toEqual(["swap"]);
+    expect(withdrawOf(world.state.txs[0]!.args)).toBe(MAX_IN + KEEP - DISPATCH);
+    expect(world.state.nativeAh).toBe(EXISTENTIAL_DEPOSIT);
+    expect(world.state.underlyingPeople).toBeGreaterThanOrEqual(SETTLE);
+    expect(run.transients).toEqual([]);
+  });
+
+  it("leaves the existential deposit once the chain refused the withdrawal, whatever the burner shows", async () => {
+    // The reference is taken after the tick's read and its dry run, and is gone again by the next
+    // read: every read shows a burner the program may empty, and the chain will not close it.
+    const world = scriptedWorld({ arrivalAfterReads: 1 });
+    world.state.nativeAh = ASK + KEEP;
+    world.state.consumersAtSubmit = 1;
+    const state = freshTickState();
+    await expect(drive(world, 1, state)).rejects.toThrow(
+      /funding program dispatch rejected: WithdrawAsset failed with FailedToTransactAsset/,
+    );
+    expect(withdrawOf(world.state.txs[0]!.args)).toBe(ASK + KEEP - DISPATCH);
+    expect(state.rejections).toBe(1);
+
+    const retry = await drive(world, 2, state);
+    expect(retry.steps).toEqual(["swap", "done"]);
+    expect(withdrawOf(world.state.txs[1]!.args)).toBe(
+      ASK + KEEP - DISPATCH - EXISTENTIAL_DEPOSIT - DISPATCH,
+    );
+    expect(world.state.nativeAh).toBe(EXISTENTIAL_DEPOSIT);
+  });
+
+  it("converts a small burner the chain will not close at the ask, a refused attempt included", async () => {
+    // Small enough that the headroom is under the existential deposit: after the refused attempt's
+    // fee, only what the ask carries on top still clears the gate.
+    const small = { settleAmount: 20_000n, remoteFeeBuffer: 1_000n };
+    const quoted = ((small.settleAmount + small.remoteFeeBuffer) * QUOTED) / BUY;
+    expect(withHeadroom(quoted, DEFAULT_SLIPPAGE_PCT) - quoted).toBeLessThan(EXISTENTIAL_DEPOSIT);
+    const world = scriptedWorld({ arrivalAfterReads: 1, remoteFee: 500n });
+    const api = (world.client as unknown as { getTypedApi: () => never }).getTypedApi();
+    world.state.nativeAh = await sizeNativeBudget({
+      client: world.client,
+      underlyingAssetId: 50_000_413,
+      ...small,
+      keepNativeForFees: KEEP,
+      keepAliveNative: await keepAliveNative(api, DISPATCH),
+    });
+    world.state.consumersAtSubmit = 1;
+    const state = freshTickState();
+    await expect(drive(world, 1, state, POOL, undefined, small)).rejects.toThrow(
+      /WithdrawAsset failed with FailedToTransactAsset/,
+    );
+
+    const retry = await drive(world, 2, state, POOL, undefined, small);
+    expect(retry.steps).toEqual(["swap", "done"]);
+    expect(world.state.nativeAh).toBe(EXISTENTIAL_DEPOSIT);
+    expect(world.state.underlyingPeople).toBeGreaterThanOrEqual(small.settleAmount);
+  });
 });
 
 describe("tickOnce on the PSM tier", () => {
@@ -1482,24 +1733,25 @@ describe("tickOnce on the PSM tier", () => {
     expect(run.steps).toEqual(["swap", "await-arrival", "done"]);
     expect(run.txs).toEqual(["swap"]);
     expect(run.state).toMatchObject({ attempts: 1, xcmSubmitted: true, psmRefusals: 0 });
-    // The destination fee took the buffer exactly, so the target landed plus the cushion the
-    // dispatch fee did not need: it is asked for but not held back, so it mints. The burner keeps
-    // USDt's min_balance, which kept its account alive through the batch, plus the unspent tenth
-    // of the fee allowance the program deposited back.
+    // The destination fee took the buffer exactly, so the target landed. The burner keeps USDt's
+    // min_balance, which kept its account alive through the batch, the unspent tenth of the fee
+    // allowance the program deposited back, and the margin the dispatch fee did not need.
     expect(world.state.underlyingPeople).toBe(PSM_LANDED);
-    expect(PSM_LANDED).toBeGreaterThan(SETTLE);
-    expect(world.state.usdtAh).toBe(MIN_BALANCE + ALLOWANCE - FEES_USDT);
+    expect(PSM_LANDED).toBeGreaterThanOrEqual(SETTLE);
+    expect(world.state.usdtAh).toBe(MIN_BALANCE + ALLOWANCE - FEES_USDT + DISPATCH_MARGIN_USDT);
 
     const [tx] = world.state.txs;
-    // The mint takes everything the dispatch fee and the held-back USDT leave, at the route's fee
-    // verbatim, so it covers the target and mints the unused cushion on top.
-    expect(tx!.mint.external_amount).toBe(PSM_DEPOSIT - DISPATCH_USDT - HELD_BACK);
+    // The mint takes everything the dispatch fee with its margin and the held-back USDT leave, at
+    // the route's fee verbatim, so it covers the target.
+    expect(tx!.mint.external_amount).toBe(
+      PSM_DEPOSIT - DISPATCH_USDT - DISPATCH_MARGIN_USDT - HELD_BACK,
+    );
     expect(psmMintOut(tx!.mint.external_amount, ROUTE.feeRate)).toBeGreaterThanOrEqual(BUY);
     expect(tx!.mint.max_fee).toBe(ROUTE.feeRate);
     // The program withdraws what the mint paid out and the fee allowance in USDT, pays the fees
     // from that allowance, exchanges nothing, and ends by refunding the surplus.
     const withdrawn = instruction(tx!.args, "WithdrawAsset") as Fungible[];
-    // Everything the mint paid out, the unused cushion included.
+    // Everything the mint paid out.
     expect(withdrawn.find(isCash)!.fun.value).toBe(PSM_LANDED + BUFFER);
     expect(withdrawn.find(isUsdt)!.fun.value).toBe(ALLOWANCE);
     const payFees = (instruction(tx!.args, "PayFees") as { asset: Fungible }).asset;
@@ -1559,9 +1811,9 @@ describe("tickOnce on the PSM tier", () => {
     const run = await drive(world, 4, freshTickState(), ROUTE);
     expect(run.steps).toEqual(["swap", "done"]);
     expect(world.state.txs[0]!.mint.external_amount).toBe(
-      PSM_DEPOSIT + 1_000_000n - DISPATCH_USDT - HELD_BACK,
+      PSM_DEPOSIT + 1_000_000n - DISPATCH_USDT - DISPATCH_MARGIN_USDT - HELD_BACK,
     );
-    expect(world.state.usdtAh).toBe(MIN_BALANCE + ALLOWANCE - FEES_USDT);
+    expect(world.state.usdtAh).toBe(MIN_BALANCE + ALLOWANCE - FEES_USDT + DISPATCH_MARGIN_USDT);
     expect(world.state.underlyingPeople).toBeGreaterThan(SETTLE);
     expect(run.transients).toEqual([]);
   });
@@ -1664,7 +1916,7 @@ describe("tickOnce on the PSM tier", () => {
     expect(retry.steps).toEqual(["swap", "done"]);
     expect(state).toMatchObject({ attempts: 2, psmRefusals: 1, xcmSubmitted: true });
     expect(world.state.underlyingPeople).toBe(PSM_LANDED);
-    expect(world.state.usdtAh).toBe(MIN_BALANCE + ALLOWANCE - FEES_USDT);
+    expect(world.state.usdtAh).toBe(MIN_BALANCE + ALLOWANCE - FEES_USDT + DISPATCH_MARGIN_USDT);
   });
 });
 
@@ -1681,17 +1933,19 @@ describe("tickOnce on the stable pool tier", () => {
     expect(run.txs).toEqual(["swap"]);
     expect(run.state).toMatchObject({ attempts: 1, xcmSubmitted: true });
     expect(world.state.underlyingPeople).toBeGreaterThanOrEqual(SETTLE);
-    // The burner keeps the stable's min_balance, which kept its account alive, plus the unspent
-    // tenth of the fee allowance the program deposited back.
-    expect(world.state.stableAh).toBe(MIN_BALANCE + ALLOWANCE_STABLE - FEES_STABLE);
+    // The burner keeps the stable's min_balance, which kept its account alive, the unspent tenth
+    // of the fee allowance the program deposited back, and the margin the dispatch fee did not need.
+    expect(world.state.stableAh).toBe(
+      MIN_BALANCE + ALLOWANCE_STABLE - FEES_STABLE + DISPATCH_MARGIN_STABLE,
+    );
     expect(run.transients).toEqual([]);
 
     const [tx] = world.state.txs;
     const args = tx!.args;
-    // Everything the dispatch fee and the held-back stable leave is exchanged: the plain quote
-    // plus the cushion the fees did not take.
-    const spend = STABLE_DEPOSIT - DISPATCH_STABLE - HELD_BACK_STABLE;
-    expect(spend).toBeGreaterThan(STABLE_QUOTED);
+    // Everything the dispatch fee with its margin and the held-back stable leave is exchanged:
+    // the plain quote.
+    const spend = STABLE_DEPOSIT - DISPATCH_STABLE - DISPATCH_MARGIN_STABLE - HELD_BACK_STABLE;
+    expect(spend).toBe(STABLE_QUOTED);
     const withdrawn = instruction(args, "WithdrawAsset") as Fungible[];
     expect(withdrawn).toHaveLength(1);
     expect(withdrawn[0]!.fun.value).toBe(spend + ALLOWANCE_STABLE);
@@ -1717,6 +1971,27 @@ describe("tickOnce on the stable pool tier", () => {
     expect(args.max_weight).toEqual({ ref_time: 1_000_000n, proof_size: 1_000n });
     // The dispatch fee is charged in the stable, with the tick's anchor.
     expect(tx!.options).toEqual({ asset: TOKENS.USDC.location, ...SIGN_OPTIONS });
+  });
+
+  it("prices the delivery fee for the burner's whole balance going into the stable pool", async () => {
+    // A pool of one USDC, so the allowance shows which amount the estimate was given: the whole
+    // balance, not the spend or the quote.
+    const reserve = 1_000_000n;
+    const deposit = STABLE_DEPOSIT + 1_000_000n;
+    const world = scriptedStableWorld({ arrivalAfterReads: 1, stableReserve: reserve });
+    world.state.stableAh = deposit;
+    const run = await drive(world, 4, freshTickState(), STABLE_ROUTE);
+    expect(run.steps).toEqual(["swap", "done"]);
+    const allowance = withFeeMargin(
+      LOCAL_STABLE + pricedAfterSpend(DELIVERY_QUOTED, reserve, deposit),
+    );
+    // Priced on the spend instead, the allowance would come out lower.
+    const spend = deposit - DISPATCH_STABLE - DISPATCH_MARGIN_STABLE - MIN_BALANCE - allowance;
+    expect(allowance).toBeGreaterThan(
+      withFeeMargin(LOCAL_STABLE + pricedAfterSpend(DELIVERY_QUOTED, reserve, spend)),
+    );
+    const payFees = (instruction(world.state.txs[0]!.args, "PayFees") as { asset: Fungible }).asset;
+    expect(payFees.fun.value).toBe(allowance);
   });
 
   it("gates on the two-hop quote, then the fees: short of the bare swap waits without the fee reads", async () => {
@@ -1755,9 +2030,11 @@ describe("tickOnce on the stable pool tier", () => {
     expect(run.steps).toEqual(["swap", "done"]);
     const [first] = exchangesOf(world.state.txs[0]!.args);
     expect((first!.give.value as Fungible[])[0]!.fun.value).toBe(
-      STABLE_DEPOSIT + 1_000_000n - DISPATCH_STABLE - HELD_BACK_STABLE,
+      STABLE_DEPOSIT + 1_000_000n - DISPATCH_STABLE - DISPATCH_MARGIN_STABLE - HELD_BACK_STABLE,
     );
-    expect(world.state.stableAh).toBe(MIN_BALANCE + ALLOWANCE_STABLE - FEES_STABLE);
+    expect(world.state.stableAh).toBe(
+      MIN_BALANCE + ALLOWANCE_STABLE - FEES_STABLE + DISPATCH_MARGIN_STABLE,
+    );
     expect(world.state.underlyingPeople).toBeGreaterThan(SETTLE);
   });
 
@@ -1796,7 +2073,7 @@ describe("tickOnce on the stable pool tier", () => {
       world.state.priceBps = 10_600n; // moves past the headroom right after the gate was judged
       return quoted;
     };
-    await expect(drive(world, 1, state, STABLE_ROUTE)).rejects.toThrow(/below the target/);
+    await expect(drive(world, 1, state, STABLE_ROUTE)).rejects.toBeInstanceOf(FundingPriceError);
     expect(world.state.txs).toEqual([]);
     expect(world.state.stableAh).toBe(STABLE_DEPOSIT);
     expect(state).toMatchObject({ attempts: 0, xcmSubmitted: false });
@@ -1829,27 +2106,30 @@ describe("tickOnce on the stable pool tier", () => {
 
   it("prices the dispatch on the program it submits, and builds it again when the stand-in priced short", async () => {
     // The stand-in is shorter than the program and prices the dispatch 25 units short. The submit
-    // prices the program itself and keeps that much back.
-    const world = scriptedStableWorld({
-      dispatchOnProgram: DISPATCH_STABLE + 25n,
-      arrivalAfterReads: 1,
-    });
-    world.state.stableAh = STABLE_DEPOSIT;
+    // prices the program itself and keeps that much back, with its margin: the deposit carries a
+    // surplus, so the whole margin fits.
+    const priced = DISPATCH_STABLE + 25n;
+    const deposit = STABLE_DEPOSIT + 1_000n;
+    const world = scriptedStableWorld({ dispatchOnProgram: priced, arrivalAfterReads: 1 });
+    world.state.stableAh = deposit;
     const run = await drive(world, 4, freshTickState(), STABLE_ROUTE);
     expect(run.steps).toEqual(["swap", "done"]);
     const [tx] = world.state.txs;
     const withdrawn = (instruction(tx!.args, "WithdrawAsset") as Fungible[])[0]!.fun.value;
-    expect(withdrawn).toBe(STABLE_DEPOSIT - (DISPATCH_STABLE + 25n) - MIN_BALANCE);
-    // The charge matched what was kept: the burner keeps its min_balance and the unspent
-    // allowance.
-    expect(world.state.stableAh).toBe(MIN_BALANCE + ALLOWANCE_STABLE - FEES_STABLE);
+    expect(withdrawn).toBe(deposit - withFeeMargin(priced) - MIN_BALANCE);
+    // The charge matched the price: the burner keeps its min_balance, the unspent allowance and
+    // the fee's margin.
+    expect(world.state.stableAh).toBe(
+      MIN_BALANCE + ALLOWANCE_STABLE - FEES_STABLE + withFeeMargin(priced) - priced,
+    );
     expect(world.state.underlyingPeople).toBeGreaterThanOrEqual(SETTLE);
   });
 
   it("a charge above what was kept sweeps the remainder into the holding: the transfer names the CASH, and the refund revives the account", async () => {
     const unspent = ALLOWANCE_STABLE - FEES_STABLE;
+    const kept = withFeeMargin(DISPATCH_STABLE);
     const world = scriptedStableWorld({
-      dispatchAtSubmit: DISPATCH_STABLE + unspent - 2n,
+      dispatchAtSubmit: kept + unspent - 2n,
       arrivalAfterReads: 1,
     });
     world.state.stableAh = STABLE_DEPOSIT;
@@ -1869,7 +2149,7 @@ describe("tickOnce on the stable pool tier", () => {
 
     // Past what the refund can revive, the program fails at its last instruction and rolls back
     // whole. The charge is gone.
-    const charge = DISPATCH_STABLE + unspent + 1n;
+    const charge = kept + unspent + 1n;
     const over = scriptedStableWorld({ dispatchAtSubmit: charge });
     over.state.stableAh = STABLE_DEPOSIT;
     await expect(drive(over, 1, freshTickState(), STABLE_ROUTE)).rejects.toThrow(
@@ -1901,7 +2181,7 @@ describe("tickOnce on the stable pool tier", () => {
 
     // Two of one answer, then another: the count starts over, and a landed program clears it.
     const mixed = scriptedStableWorld({ stableAtSubmitBps: 10_600n, arrivalAfterReads: 1 });
-    const charge = DISPATCH_STABLE + ALLOWANCE_STABLE - FEES_STABLE + 1n;
+    const charge = withFeeMargin(DISPATCH_STABLE) + ALLOWANCE_STABLE - FEES_STABLE + 1n;
     mixed.state.stableAh = STABLE_DEPOSIT + 3n * DISPATCH_STABLE + charge;
     const fresh = freshTickState();
     for (let n = 0; n < 2; n += 1) {
@@ -1961,6 +2241,9 @@ describe("tickOnce on the stable pool tier", () => {
 // The dotUSD tier: the same target from a dotUSD deposit, the underlying itself, every fee in it.
 const DOTUSD_ROUTE: ConversionRoute = { tier: "dotusd" };
 const DISPATCH_DOTUSD = 4_000n;
+/** The margin kept out of the send for the dispatch fee, left on the burner by a charge at the
+ *  price. */
+const DISPATCH_MARGIN_DOTUSD = withFeeMargin(DISPATCH_DOTUSD) - DISPATCH_DOTUSD;
 const LOCAL_DOTUSD = 90n;
 const DELIVERY_DOTUSD = 10n;
 const FEES_DOTUSD = LOCAL_DOTUSD + DELIVERY_DOTUSD;
@@ -2136,8 +2419,11 @@ describe("tickOnce on the dotUSD tier", () => {
     expect(run.steps).toEqual(["swap", "await-arrival", "done"]);
     expect(run.state).toMatchObject({ attempts: 1, xcmSubmitted: true });
     expect(world.state.underlyingPeople).toBeGreaterThanOrEqual(SETTLE);
-    // The burner keeps the min_balance and the unspent tenth of the fee allowance.
-    expect(world.state.underlyingAh).toBe(MIN_BALANCE_DOTUSD + ALLOWANCE_DOTUSD - FEES_DOTUSD);
+    // The burner keeps the min_balance, the unspent tenth of the fee allowance and the margin the
+    // dispatch fee did not need.
+    expect(world.state.underlyingAh).toBe(
+      MIN_BALANCE_DOTUSD + ALLOWANCE_DOTUSD - FEES_DOTUSD + DISPATCH_MARGIN_DOTUSD,
+    );
 
     const [tx] = world.state.txs;
     const args = tx!.args;
@@ -2148,9 +2434,9 @@ describe("tickOnce on the dotUSD tier", () => {
       "RefundSurplus",
       "DepositAsset",
     ]);
-    // Everything the dispatch fee and the held-back part leave is sent, the cushion included.
-    const send = DOTUSD_DEPOSIT - DISPATCH_DOTUSD - HELD_BACK_DOTUSD;
-    expect(send).toBeGreaterThan(BUY);
+    // Everything the dispatch fee with its margin and the held-back part leave is sent: the target.
+    const send = DOTUSD_DEPOSIT - DISPATCH_DOTUSD - DISPATCH_MARGIN_DOTUSD - HELD_BACK_DOTUSD;
+    expect(send).toBe(BUY);
     expect((instruction(args, "WithdrawAsset") as Fungible[])[0]!.fun.value).toBe(
       send + ALLOWANCE_DOTUSD,
     );
@@ -2314,6 +2600,149 @@ describe("the submit, and the arrival on People", () => {
     expect(state).toMatchObject({ attempts: 2, nonceAtSubmit: null, inclusionBlock: null });
   });
 
+  it("takes a deposit at the best block, before Asset Hub finalizes it, and dry-runs as the burner there", async () => {
+    const world = funded();
+    world.chain.finalityHeld = true;
+    world.state.unfinalCredit = world.state.nativeAh;
+    const run = await drive(world, 2);
+    expect(run.steps).toEqual(["swap", "done"]);
+    expect(run.state.fundsSeenAt).toBe(2_000);
+    // The fee estimate's dry run and the one before the submit both read the best block.
+    expect(world.state.dryRunsAt).toEqual(["best", "best"]);
+  });
+
+  it("sends nothing while a fork took the deposit's block with the conversion, and converts it again once the transfer is back", async () => {
+    const world = funded({ quoteAfterXcm: true });
+    world.chain.finalityHeld = true;
+    world.people.finalityHeld = true;
+    const deposit = world.state.nativeAh;
+    world.state.unfinalCredit = deposit;
+    const state = freshTickState();
+    expect((await drive(world, 2, state)).steps).toEqual(["swap", "done"]);
+
+    // The fork that took the conversion's block took the deposit's too. The empty burner reads
+    // as the program having run, so the run holds and sends nothing, through finality rounds
+    // that pass the block it watched while nothing arrives on People.
+    world.discard();
+    world.state.nativeAh = 0n;
+    world.state.unfinalCredit = 0n;
+    const gone = await drive(world, 3, state);
+    expect(gone.steps).toEqual(["await-arrival", "await-arrival", "await-arrival"]);
+    expect(gone.txs).toEqual(["swap"]);
+
+    // The transfer is back in a best block, not yet final: the program never took it, and it
+    // goes out again.
+    world.state.nativeAh = deposit;
+    world.state.unfinalCredit = deposit;
+    const again = await drive(world, 3, state);
+    expect(again.steps).toEqual(["swap", "done"]);
+    expect(again.txs).toEqual(["swap", "swap"]);
+  });
+
+  it("takes the deposit as gone once the program's block was replaced and the burner stays empty with nothing on People, and as back when it returns", async () => {
+    const world = funded({ quoteAfterXcm: true });
+    world.chain.finalityHeld = true;
+    world.people.finalityHeld = true;
+    const deposit = world.state.nativeAh;
+    world.state.unfinalCredit = deposit;
+    const state = freshTickState();
+    expect((await drive(world, 2, state)).steps).toEqual(["swap", "done"]);
+
+    // The fork took the deposit with the program. Found replaced, the run first waits for the
+    // program's CASH on People, as a program put back into a later block would show it.
+    world.discard();
+    world.state.nativeAh = 0n;
+    world.state.unfinalCredit = 0n;
+    const at = (now: number) => ({ now: () => now });
+    const found = await drive(world, 1, state, POOL, undefined, at(100_000));
+    expect(found.steps).toEqual(["await-arrival"]);
+    expect(state).toMatchObject({ replacedAt: 100_000, depositLeftAt: null });
+    expect(state.fundsSeenAt).not.toBeNull();
+
+    // Still nothing on People and the burner still empty a minute on: the deposit is gone, and
+    // the program never ran.
+    const gone = await drive(world, 1, state, POOL, undefined, at(100_000 + DEPOSIT_GONE_AFTER_MS));
+    expect(gone.steps).toEqual(["await-native"]);
+    expect(state).toMatchObject({
+      fundsSeenAt: null,
+      depositLeftAt: 100_000 + DEPOSIT_GONE_AFTER_MS,
+      replacedAt: null,
+      xcmSubmitted: false,
+      nonceAtSubmit: null,
+      inclusionBlock: null,
+    });
+    expect(gone.txs).toEqual(["swap"]);
+
+    // The transfer is back: seen again, no longer gone, and converted.
+    world.state.nativeAh = deposit;
+    world.state.unfinalCredit = deposit;
+    const back = await drive(world, 3, state);
+    expect(back.steps).toEqual(["swap", "done"]);
+    expect(back.txs).toEqual(["swap", "swap"]);
+    expect(state.depositLeftAt).toBeNull();
+  });
+
+  it("leaves a replaced program to the host once a claim is registered, however long People shows nothing", async () => {
+    const world = funded({ quoteAfterXcm: true });
+    world.chain.finalityHeld = true;
+    world.people.finalityHeld = true;
+    world.state.unfinalCredit = world.state.nativeAh;
+    const state = freshTickState();
+    expect((await drive(world, 2, state)).steps).toEqual(["swap", "done"]);
+
+    world.discard();
+    world.state.nativeAh = 0n;
+    world.state.unfinalCredit = 0n;
+    const claimed = (now: number) => ({ now: () => now, claimRegistered: true });
+    await drive(world, 1, state, POOL, undefined, claimed(100_000));
+    await drive(world, 1, state, POOL, undefined, claimed(100_000 + DEPOSIT_GONE_AFTER_MS));
+    expect(state).toMatchObject({ depositLeftAt: null, replacedAt: null });
+    expect(state.fundsSeenAt).not.toBeNull();
+  });
+
+  it("does not take a conversion as run on an arrival a fork took with it, and converts the deposit once it is back", async () => {
+    const world = funded({ loseAnswer: "included", quoteAfterXcm: true, arrivalAfterReads: 1 });
+    world.chain.finalityHeld = true;
+    world.people.finalityHeld = true;
+    const deposit = world.state.nativeAh;
+    world.state.unfinalCredit = deposit;
+    const state = freshTickState();
+    await lostTick(world, state);
+    // The conversion reaped the burner, and its CASH shows at People's best block.
+    world.nonce.latest = 0;
+    world.nonce.finalized = 0;
+    world.state.loseAnswer = null;
+    expect((await drive(world, 1, state)).steps).toEqual(["done"]);
+    expect(state.arrived).toBe(true);
+
+    // A fork takes the deposit, the conversion and the arrival, and finality passes the block the
+    // run watched: the arrival seen at the best block is no proof, so nothing stands as done.
+    world.discard();
+    world.state.nativeAh = 0n;
+    world.state.unfinalCredit = 0n;
+    expect((await drive(world, 1, state)).steps).toEqual(["await-arrival"]);
+
+    // The transfer is back, not yet final, and goes out again.
+    world.state.nativeAh = deposit;
+    world.state.unfinalCredit = deposit;
+    const again = await drive(world, 3, state);
+    expect(again.steps).toEqual(["swap", "done"]);
+    expect(again.txs).toEqual(["swap", "swap"]);
+  });
+
+  it("finds the trap a conversion left on People after its answer was lost, though the empty burner proves nothing", async () => {
+    const world = funded({ loseAnswer: "included", trapOnLanding: true, quoteAfterXcm: true });
+    const state = freshTickState();
+    await lostTick(world, state);
+    // The conversion reaped the burner, so its nonce starts over and Asset Hub shows nothing of it.
+    world.nonce.latest = 0;
+    world.nonce.finalized = 0;
+    world.state.loseAnswer = null;
+    const error = await drive(world, 3, state).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(FundingTrappedError);
+    expect(world.state.txs.map((t) => t.call)).toEqual(["swap"]);
+  });
+
   it("ends the run on a short arrival only once People's finalized block shows it", async () => {
     const world = funded({
       remoteFee: BUFFER * 3n,
@@ -2330,6 +2759,21 @@ describe("the submit, and the arrival on People", () => {
     world.people.finalize();
     await expect(drive(world, 1, state)).rejects.toBeInstanceOf(FundingShortfallError);
     expect(held.txs).toEqual(["swap"]);
+  });
+
+  it("sends, reports and records nothing of a submit the run no longer allows", async () => {
+    const world = funded();
+    const state = freshTickState();
+    const facts: string[] = [];
+    await expect(
+      drive(world, 1, state, POOL, undefined, {
+        maySubmit: () => false,
+        onConversion: (fact) => facts.push(fact.type),
+      }),
+    ).rejects.toThrow(/funding program not sent: the run was stopped during the tick/);
+    expect(world.state.txs).toHaveLength(0);
+    expect(facts).toEqual([]);
+    expect(state).toMatchObject({ attempts: 0, nonceAtSubmit: null });
   });
 
   it("records the nonce and the People balance before the submit leaves, and keeps them with the block it landed in", async () => {
@@ -2349,6 +2793,7 @@ describe("the submit, and the arrival on People", () => {
         ...freshTickState(),
         attempts: 1,
         fundsSeenAt: 2_000,
+        heldReadAt: 2_000,
         nonceAtSubmit: 0,
         peopleAtXcm: 3n,
         sentToPeople: expect.any(BigInt),
@@ -2755,9 +3200,10 @@ describe("the submit, and the arrival on People", () => {
     expect(rest.txs).toEqual(["swap"]);
   });
 
-  it("takes a lost submit settled as landed as final from the reaped burner on the finalized chain", async () => {
-    const world = funded({ loseAnswer: "included", quoteAfterXcm: true, arrivalAfterReads: 4 });
+  it("takes a lost submit settled as landed as final from the reaped burner only once People's finalized block shows its CASH", async () => {
+    const world = funded({ loseAnswer: "included", quoteAfterXcm: true, arrivalAfterReads: 6 });
     world.chain.finalityHeld = true;
+    world.people.finalityHeld = true;
     const state = freshTickState();
     await lostTick(world, state);
     // The program landed and reaped the burner: its nonce starts over and nothing is left on it.
@@ -2767,14 +3213,18 @@ describe("the submit, and the arrival on People", () => {
     expect((await drive(world, 1, state)).steps).toEqual(["await-arrival"]);
     expect(state).toMatchObject({ nonceAtSubmit: 0, inclusionHash: null });
 
+    // Asset Hub is final past the block, and the empty burner proves nothing on its own: the run
+    // holds, sending nothing, through the arrival at People's best block.
     world.chain.finalize();
-    world.chain.reads.length = 0;
-    expect((await drive(world, 1, state)).steps).toEqual(["await-arrival"]);
-    expect(world.chain.reads).toEqual(["number@finalized", "nonce@finalized"]);
+    const arrival = await drive(world, 4, state);
+    expect(arrival.steps.at(-1)).toBe("done");
+    expect(arrival.txs).toEqual(["swap"]);
+    expect(state.nonceAtSubmit).toBe(0);
+
+    // Once People's finalized block holds the CASH, the conversion is final.
+    world.people.finalize();
+    expect((await drive(world, 1, state)).steps).toEqual(["done"]);
     expect(state).toMatchObject({ xcmSubmitted: true, nonceAtSubmit: null, inclusionBlock: null });
-    const rest = await drive(world, 2, state);
-    expect(rest.steps).toEqual(["await-arrival", "done"]);
-    expect(rest.txs).toEqual(["swap"]);
   });
 
   it("takes a lost submit settled as landed as final from the burner's moved nonce when the program left the account standing, as on the stable tiers", async () => {
@@ -3025,11 +3475,25 @@ describe("psmDepositNeeded", () => {
         MIN_BALANCE +
         withFeeMargin(DISPATCH_USDT + 4_000n + 250n),
     );
-    // The mint is never short of the target: what the cushion leaves after the fees are actually
-    // charged is minted too, so the buyer is over-served rather than left waiting.
+    // The mint is never short of the target, the dispatch fee's margin kept out of it too.
     expect(
-      psmMintOut(needed - DISPATCH_USDT - fees.heldBackExternal, ROUTE.feeRate),
+      psmMintOut(needed - withFeeMargin(DISPATCH_USDT) - fees.heldBackExternal, ROUTE.feeRate),
     ).toBeGreaterThanOrEqual(BUY);
+  });
+});
+
+describe("leftToConvert", () => {
+  const PRICED = 1_207n;
+  const HELD = 70_000n;
+  // What the deposit holds over the target, the held-back part and the priced fee, and what then
+  // stays out of the conversion for the fee.
+  it.each<[string, bigint, bigint]>([
+    ["keeps the whole margin when the rest covers the target", 500n, withFeeMargin(PRICED)],
+    ["keeps what a tight deposit holds over the target", 50n, PRICED + 50n],
+    ["never keeps less than the priced fee", -50n, PRICED],
+  ])("%s", (_name, spare, kept) => {
+    const deposit = BUY + HELD + PRICED + spare;
+    expect(deposit - HELD - leftToConvert(deposit, PRICED, HELD, BUY)).toBe(kept);
   });
 });
 
@@ -3140,69 +3604,42 @@ describe("quoteNativeInMax", () => {
   });
 });
 
+describe("directSlippagePct", () => {
+  it.each<[string, ConversionRoute, number]>([
+    ["native pool", POOL, 1],
+    ["stable pool", STABLE_ROUTE, 0.5],
+  ])("%s route", (_name, route, pct) => {
+    expect(directSlippagePct(route)).toBe(pct);
+  });
+});
+
 describe("discoverPool", () => {
-  const apiWith = (entries: unknown[]) =>
-    ({ query: { AssetConversion: { Pools: { getEntries: async () => entries } } } }) as never;
+  const apiWith = (keys: unknown[]) =>
+    ({ query: { AssetConversion: { Pools: poolTable(keys) } } }) as never;
+  /** The underlying's GeneralIndex under a location that is not the underlying's. */
+  const lookalike = {
+    parents: 1,
+    interior: {
+      type: "X3",
+      value: [{ type: "Parachain", value: 2000 }, ...UNDERLYING_LOC.interior.value],
+    },
+  };
 
-  it("finds the pool from either key order", async () => {
-    const flipped = await discoverPool(
-      apiWith([{ keyArgs: [[UNDERLYING_LOC, NATIVE_LOC]] }]),
+  it("reads the pool under its exact key and returns those locations", async () => {
+    const pool = await discoverPool(
+      apiWith([
+        [NATIVE_LOC, lookalike],
+        [NATIVE_LOC, UNDERLYING_LOC],
+      ]),
       50_000_413,
     );
-    expect(flipped).toEqual({ native: NATIVE_LOC, underlying: UNDERLYING_LOC });
+    expect(pool).toEqual({ native: NATIVE_LOC, underlying: UNDERLYING_LOC });
   });
 
-  it("throws when no pool exists or none pairs the underlying with the native", async () => {
-    await expect(discoverPool(apiWith([]), 50_000_413)).rejects.toThrow(
-      /no native AssetConversion pool/,
+  it("throws when the pool does not exist, whatever else carries its GeneralIndex", async () => {
+    await expect(discoverPool(apiWith([[NATIVE_LOC, lookalike]]), 50_000_413)).rejects.toThrow(
+      /no native AssetConversion pool found for underlying asset 50000413/,
     );
-    // an underlying/underlying pool (counter-side not interior-Here) must not match
-    await expect(
-      discoverPool(apiWith([{ keyArgs: [[UNDERLYING_LOC, UNDERLYING_LOC]] }]), 50_000_413),
-    ).rejects.toThrow(/no native AssetConversion pool/);
-    // a pool for a different GeneralIndex must not match
-    await expect(
-      discoverPool(
-        apiWith([
-          {
-            keyArgs: [
-              [
-                NATIVE_LOC,
-                {
-                  parents: 0,
-                  interior: {
-                    type: "X2",
-                    value: [
-                      { type: "PalletInstance", value: 50 },
-                      { type: "GeneralIndex", value: 999n },
-                    ],
-                  },
-                },
-              ],
-            ],
-          },
-        ]),
-        50_000_413,
-      ),
-    ).rejects.toThrow(/no native AssetConversion pool/);
-  });
-
-  it("matches GeneralIndex regardless of number/bigint decoding", async () => {
-    const numericLoc = {
-      parents: 0,
-      interior: {
-        type: "X2",
-        value: [
-          { type: "PalletInstance", value: 50 },
-          { type: "GeneralIndex", value: 50_000_413 }, // number, not bigint
-        ],
-      },
-    };
-    const found = await discoverPool(
-      apiWith([{ keyArgs: [[NATIVE_LOC, numericLoc]] }]),
-      50_000_413,
-    );
-    expect(found.underlying).toBe(numericLoc);
   });
 });
 
@@ -3234,6 +3671,20 @@ describe("sizeNativeBudget", () => {
         keepNativeForFees: KEEP,
       }),
     ).toBe(ASK + KEEP);
+  });
+
+  it("adds what a burner the chain keeps open needs on top of the headroom", async () => {
+    const world = scriptedWorld();
+    const api = (world.client as unknown as { getTypedApi: () => never }).getTypedApi();
+    const budget = await sizeNativeBudget({
+      client: world.client,
+      underlyingAssetId: 50_000_413,
+      settleAmount: SETTLE,
+      remoteFeeBuffer: BUFFER,
+      keepNativeForFees: KEEP,
+      keepAliveNative: await keepAliveNative(api, DISPATCH),
+    });
+    expect(budget).toBe(ASK + KEEP + EXISTENTIAL_DEPOSIT + DISPATCH);
   });
 });
 
@@ -3293,7 +3744,7 @@ describe("the headroom survives a price move", () => {
       world.state.priceBps = 10_600n; // moves past the headroom right after the gate was judged
       return quoted;
     };
-    await expect(drive(world, 1, state)).rejects.toThrow(/below the target/);
+    await expect(drive(world, 1, state)).rejects.toBeInstanceOf(FundingPriceError);
     expect(world.state.txs).toEqual([]);
     expect(world.state.nativeAh).toBe(ASK + KEEP); // nothing spent
     expect(state).toMatchObject({ attempts: 0, xcmSubmitted: false });
@@ -3591,24 +4042,23 @@ describe("describeDispatchError", () => {
 });
 
 describe("createManualRail", () => {
-  it("quotes identity (with decimal ceil-normalization) and hands out the ephemeral itself", async () => {
+  it("quotes the target in the token's units, rounded up to two decimals, and hands out the ephemeral itself", async () => {
     const rail = createManualRail({ now: () => 1_000, depositExpiryMs: 500 });
     const quote = await rail.getQuote({
       sourceId: "dot-assethub",
-      target: { amount: 5_000_000n, decimals: 6 }, // 5 whole at 6-dec -> 5e10 at 10-dec
+      target: { amount: 5_001_001n, decimals: 6 }, // 5.001001 at 6-dec -> 50_010_010_000 at 10-dec
     });
-    expect(quote.source.amount).toBe(50_000_000_000n);
-    expect(quote.source.formatted).toBe("5");
+    expect(quote.source.amount).toBe(50_100_000_000n);
+    expect(quote.source.formatted).toBe("5.01");
 
     const channel = await rail.requestDepositAddress({
       quote,
       destAddress: "5EphemeralOnAssetHub",
-      refundAddress: "unused",
     });
+    expect(channel.deposit).toMatchObject({ amount: 50_100_000_000n, formatted: "5.01" });
     expect(channel.deposit.address).toBe("5EphemeralOnAssetHub");
     expect(channel.deposit.expiresAt).toBe(1_500);
     expect((await rail.getStatus("manual")).status).toBe("waiting");
-    expect((await rail.probeLiquidity("dot-assethub")).status).toBe("available");
     expect(rail.sources()[0]?.sourceId).toBe("dot-assethub");
   });
 
@@ -3620,7 +4070,7 @@ describe("createManualRail", () => {
     });
     expect(quote.source).toEqual({
       amount: 5_000_000n,
-      formatted: "5",
+      formatted: "5.00",
       assetSymbol: "USDT",
       decimals: 6,
     });

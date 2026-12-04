@@ -17,12 +17,12 @@
 // The XCM's transaction fee is paid in PAS and estimated with a margin. People withdraws a fee
 // while keeping the account alive, so the key must hold the existential deposit on top of the
 // fee when the XCM is signed; the swap buys both. A dry run charges no fee, so the withdrawn PAS
-// is what the key holds less the reserve; what the reserve leaves unspent is below the
+// is what the key can send less the reserve; what the reserve leaves unspent is below the
 // existential deposit and the chain reaps it with the account.
 
 import { paseo_next_v2 } from "@polkadot-api/descriptors";
 import type { TypedApi } from "polkadot-api";
-import { TOKENS } from "@getsome/core";
+import { sendableNative, TOKENS } from "@getsome/core";
 import { CASH_LOCATION } from "@getsome/people";
 import {
   creditedTo,
@@ -45,6 +45,7 @@ import {
   buildWithdrawXcm,
   CASH_ON_ASSET_HUB,
   forwardedStandIn,
+  psmRedeemOut,
   withdrawMessage,
   type PeopleApi,
   type Sale,
@@ -75,7 +76,7 @@ const LONGEST_AMOUNT = 2n ** 63n;
 /** The CASH a PSM-tier withdrawal has to redeem out of what the key holds on People: all of it
  *  but the earmark for Asset Hub's fees. The figure the PSM's room is judged on at quote time;
  *  the redeem itself, and what a sale is quoted, are sized from what reaches the key on Asset
- *  Hub. */
+ *  Hub. On the other tiers, the least a first hop that misses its floor leaves on the key there. */
 export const redeemAmountOf = (cashOnKey: bigint): bigint =>
   cashOnKey - destinationEarmark(cashOnKey, ASSET_HUB_FEE_BUFFER_CASH);
 
@@ -85,7 +86,7 @@ export class NeedsSwapError extends Error {
     readonly pasOnKey: bigint,
     readonly pasNeeded: bigint,
   ) {
-    super(`withdraw sizing: the key holds ${pasOnKey} PAS and the XCM needs ${pasNeeded}`);
+    super(`withdraw sizing: the key can send ${pasOnKey} PAS and the XCM needs ${pasNeeded}`);
     this.name = "NeedsSwapError";
   }
 }
@@ -100,6 +101,21 @@ export async function readPoolReserves(
     peopleApi.query.Assets.Account.getValue(CASH_LOCATION as never, poolAccount, AT_BEST),
   ]);
   return { cash: asset?.balance ?? 0n, pas: native?.data?.free ?? 0n };
+}
+
+/** The key's CASH on People and the PAS it can send (`sendableNative`), at the best head or the
+ *  finalized one. */
+export async function readKeyOnPeople(
+  peopleApi: PeopleApi,
+  address: string,
+  at: "best" | "finalized",
+): Promise<{ cash: bigint; pas: bigint }> {
+  const [asset, account, existentialDeposit] = await Promise.all([
+    peopleApi.query.Assets.Account.getValue(CASH_LOCATION as never, address, { at }),
+    peopleApi.query.System.Account.getValue(address, { at }),
+    peopleApi.constants.Balances.ExistentialDeposit(),
+  ]);
+  return { cash: asset?.balance ?? 0n, pas: sendableNative(account, existentialDeposit) };
 }
 
 /** The XCM's transaction fee in PAS with its headroom, and the weighed weight the call declares.
@@ -238,13 +254,14 @@ export interface SizeXcmInput {
   assetHubApi: AssetHubApi;
   /** The disposable key: its SS58 on People and its 32-byte public key. */
   key: { address: string; publicKeyHex: string };
-  /** What the key holds after the swap; all the CASH and all the PAS leave. */
+  /** The CASH the key holds after the swap and the PAS it can send; all of both leave. */
   cashOnKey: bigint;
   pasOnKey: bigint;
   /** The Asset Hub account that receives the funds, 32-byte public key hex. The PSM tier's XCM
    *  lands on the key instead, and the redeem pays here. */
   destinationHex: string;
-  /** The Asset Hub account that may claim a trapped program; defaults to the key. */
+  /** The Asset Hub account a sale that misses its floor leaves its funds on, and that may claim
+   *  what a program traps; defaults to the key. */
   claimerHex?: string;
   assetHubParaId: number;
   peopleParaId: number;
@@ -254,27 +271,25 @@ export interface SizeXcmInput {
   slippagePct: number;
   /** How the CASH moves to Asset Hub. */
   transfer: CashTransfer;
-  /** The least the sale must land, for a withdrawal that promised a provider an exact figure.
-   *  A floor below it is refused rather than raised: a tighter floor than the pool supports fails
-   *  the program on Asset Hub and traps the funds there. */
+  /** The least the withdrawal must land (`FundableSaleInput.minLanding`). */
   minLanding?: bigint;
 }
 
 /**
- * The sale cannot land what the withdrawal promised its provider: its floor, in the sale's token,
- * is below the payment, its fee and what the key keeps to stay alive. On the pool tiers this is
- * thrown before anything leaves People, with the CASH still on the key there beside the PAS its
- * fee swap bought; on the PSM tier at the redeem, with the CASH on the key's own Asset Hub
- * account. Terminal for the sale: the worker sends the key's funds home.
+ * The withdrawal cannot land the least it is held to, in the asset it lands: the payment a sale
+ * promised its provider, with its fee and what the key keeps to stay alive, or the least a direct
+ * withdrawal's user confirmed. Thrown before anything leaves People, with the CASH still on the
+ * key there, beside the PAS its fee swap bought once that ran; on the PSM tier at the redeem too,
+ * with the CASH on the key's own Asset Hub account; and once a sale missed its floor on Asset Hub
+ * and landed nothing, with what its program held on that account. Terminal for the withdrawal:
+ * the worker sends the key's funds home.
  */
 export class CommitmentUnfundableError extends Error {
   constructor(
     readonly floor: bigint,
     readonly needed: bigint,
   ) {
-    super(
-      `withdraw sizing: the sale's floor of ${floor} is below the ${needed} the promised payment needs`,
-    );
+    super(`withdraw sizing: the withdrawal can land ${floor}, below the ${needed} it is held to`);
     this.name = "CommitmentUnfundableError";
   }
 }
@@ -431,6 +446,39 @@ export function saleFloor(sale: Sale): bigint | undefined {
   return sale.external === undefined ? sale.minNativeOut : sale.minOut;
 }
 
+/**
+ * What `cashOnKey` CASH leaving People lands through the priced `sale`, in the asset the
+ * withdrawal lands, as a minimum is judged on it: the program's floor on the pool tiers; on the
+ * dotUSD tier the CASH itself, less all Asset Hub's fee may take of it. The PSM tier's exit is
+ * held to its own net once the CASH is on Asset Hub, so before that it is judged on what the CASH
+ * redeems for at the frozen rate, the exit's fee still to come.
+ */
+export function fundableLanding(sale: Sale, cashOnKey: bigint): bigint {
+  const floor = saleFloor(sale);
+  if (floor !== undefined) return floor;
+  return sale.tier === "psm"
+    ? psmRedeemOut(cashOnKey, sale.feeRate)
+    : cashOnKey - destinationEarmark(cashOnKey, ASSET_HUB_FEE_BUFFER_CASH);
+}
+
+export interface FundableSaleInput extends PriceSaleInput {
+  /** The least the withdrawal must land: what a sale promised its provider out of it, or what a
+   *  direct withdrawal's user confirmed. A landing below it is refused rather than the floor
+   *  raised: a tighter floor than the pool supports is a sale that misses on Asset Hub. */
+  minLanding?: bigint;
+}
+
+/** The sale priced now for `cashOnKey` CASH (`priceSale`), refused with CommitmentUnfundableError
+ *  when that CASH can no longer land `minLanding`. */
+export async function priceFundableSale(input: FundableSaleInput): Promise<Sale> {
+  const sale = await priceSale(input);
+  if (input.minLanding !== undefined) {
+    const landing = fundableLanding(sale, input.cashOnKey);
+    if (landing < input.minLanding) throw new CommitmentUnfundableError(landing, input.minLanding);
+  }
+  return sale;
+}
+
 /** The asset the forwarded program deposits: the CASH itself on the PSM tier, which lands on the
  *  key and redeems from there; the sale's token otherwise. */
 const landingAssetOf = (sale: ConversionRoute) =>
@@ -442,17 +490,13 @@ export async function sizeXcm(input: SizeXcmInput): Promise<XcmSizing> {
   // The PSM tier lands on the key itself; the hand-off's destination is where the redeem pays.
   const landingHex = input.sale.tier === "psm" ? key.publicKeyHex : input.destinationHex;
   const remoteFeesCash = destinationEarmark(input.cashOnKey, ASSET_HUB_FEE_BUFFER_CASH);
-  const sale = await priceSale({
+  const sale = await priceFundableSale({
     assetHubApi,
     route: input.sale,
     cashOnKey: input.cashOnKey,
     slippagePct: input.slippagePct,
+    minLanding: input.minLanding,
   });
-  // A withdrawal that promised a provider an exact figure needs the sale's floor to cover it.
-  const floor = saleFloor(sale);
-  if (input.minLanding !== undefined && floor !== undefined && floor < input.minLanding) {
-    throw new CommitmentUnfundableError(floor, input.minLanding);
-  }
 
   const base = (pasToWithdraw: bigint, payFeesPas: bigint): WithdrawXcmArgs => ({
     cashToSend: input.cashOnKey,

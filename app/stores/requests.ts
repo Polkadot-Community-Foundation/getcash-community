@@ -22,6 +22,8 @@ import {
   CANCEL_CONFIRM_MS,
   COALESCE_MS,
   DEPOSIT_EXPIRED_REASON,
+  DEPOSIT_WATCH_RETRY_MAX_MS,
+  DEPOSIT_WATCH_RETRY_MS,
   HIDDEN_RESET_MS,
   JOB_POLL_CLAIMING_MS,
   JOB_POLL_MS,
@@ -36,6 +38,7 @@ import {
   WORKER_STALE_MS,
   buyerPaid,
   conversionRouteOf,
+  depositGone,
   effectiveSourceId,
   handoffSaleOf,
   isDirectDeposit,
@@ -45,8 +48,10 @@ import {
   isWithdrawal,
   burnerAddressOf,
   paymentOutOfRound,
+  pausedOnPrice,
   paymentTaken,
   paymentWatchUntil,
+  priceWaitSinceOf,
   railProviderOf,
   railSawPayment,
   rankOf,
@@ -234,6 +239,22 @@ const CRITICAL_KINDS = new Set<RequestRecord["status"]["kind"]>([
   "sent",
 ]);
 
+/** A top-up that ended with its deposit gone has it on its account again: failed as lost, or, a
+ *  direct one, expired. */
+function lostDepositBack(previous: RequestRecord, next: RequestRecord): next is TopUpRecord {
+  return (
+    isTopUp(previous) &&
+    isTopUp(next) &&
+    endedGone(previous) &&
+    next.failure === undefined &&
+    next.status.kind === "deposit-seen"
+  );
+}
+
+/** Ended while its deposit was gone: the worker gave the job up, and the deposit may still land. */
+const endedGone = (record: TopUpRecord): boolean =>
+  (record.status.kind === "failed" || record.status.kind === "expired") && depositGone(record);
+
 /** A critical change is written to the host before `observe` resolves: the money's first
  *  sighting (a worker step can carry a record from rank 0 straight to converting), a terminal or
  *  side-exit kind, a failure; for a top-up the buyer's submit; for a withdrawal the prompt's
@@ -346,10 +367,11 @@ const followsWorker = (record: RequestRecord): boolean =>
   isWorkerDriven(record) || record.status.kind === "failed" || record.status.kind === "expired";
 
 /** Why the worker must be handed the request again, or null when it has the job in hand: it has
- *  no job for it (`unknown`), or it retired the job after the money was paid (`expired`): a job
+ *  no job for it (`unknown`), it retired the job after the money was paid (`expired`): a job
  *  that expired, or a withdrawal's job cancelled while the host's sheet was still up and then
- *  approved, whose CASH reached the key after all. */
-function lostHandoff(record: RequestRecord): "unknown" | "expired" | null {
+ *  approved, whose CASH reached the key after all; or it gave up a deposit as lost that is back
+ *  on the account since (`returned`). */
+function lostHandoff(record: RequestRecord): "unknown" | "expired" | "returned" | null {
   const { worker } = record.witnesses;
   if (worker === undefined || !isWorkerDriven(record)) return null;
   // A sale the purse has not been asked for has nothing for the worker yet: no CASH will come.
@@ -358,10 +380,19 @@ function lostHandoff(record: RequestRecord): "unknown" | "expired" | null {
   if (isWithdrawal(record) && worker.failure === "cancelled" && rankOf(record) >= 1) {
     return "expired";
   }
+  if (isTopUp(record) && worker.failure === "deposit-lost") return "returned";
   if (worker.failure !== "expired") return null;
   const paid = isTopUp(record) ? buyerPaid(record) : paymentTaken(record);
   return paid ? "expired" : null;
 }
+
+/** A top-up's hand-off with a deposit window that opens at `now`: the worker re-arms a job it
+ *  expired on the window of the hand-off it is sent. */
+export const withFreshDepositWindow = (
+  handoff: WorkerHandoffPayload,
+  route: TopUpRecord["route"],
+  now: number,
+): WorkerHandoffPayload => ({ ...handoff, depositExpiresAt: now + depositWindowFor(route) });
 
 /** What this surface reads of a worker's stored job record. */
 type WorkerJob = {
@@ -370,7 +401,18 @@ type WorkerJob = {
   failure?: string;
   lastError?: string;
   lastTickAt?: number | null;
-  state?: { fundsSeenAt?: number | null; psmRefusals?: number; workedMs?: number };
+  /** Kept while a submit is out and its answer has not come. */
+  submitting?: object | null;
+  state?: {
+    fundsSeenAt?: number | null;
+    depositLeftAt?: number | null;
+    emptyReadAt?: number | null;
+    heldReadAt?: number | null;
+    psmRefusals?: number;
+    workedMs?: number;
+    xcmSubmitted?: boolean;
+    nonceAtSubmit?: number | null;
+  };
   claim?: {
     phase?: string;
     amount?: string;
@@ -387,6 +429,7 @@ type WorkerJob = {
     finalized?: number;
     best?: number;
   } | null;
+  priceWaitSince?: number;
   conversion?: {
     preparedAt?: number;
     converted?: { txHash?: string; block?: number; at?: number; workedMs?: number };
@@ -416,6 +459,7 @@ type WorkerJob = {
   tier?: unknown;
   external?: unknown;
   feeRate?: unknown;
+  exactClaim?: unknown;
   createdAt?: number;
   armedAt?: number;
 };
@@ -524,12 +568,19 @@ function jobView(job: WorkerJob): WorkerJobView {
   const recovery = recoveryOf(job);
   const refusals = job.state?.psmRefusals;
   const workedMs = job.state?.workedMs;
+  const leftAt = job.state?.depositLeftAt;
+  const readAt = job.state?.emptyReadAt;
+  const heldAt = job.state?.heldReadAt;
+  const { priceWaitSince } = job;
   return {
     phase: job.phase ?? "",
     done: job.done === true,
     ...(job.failure === undefined ? {} : { failure: job.failure }),
     ...(job.lastError === undefined ? {} : { lastError: job.lastError }),
     fundsSeenAt: job.state?.fundsSeenAt ?? null,
+    ...(isNumber(leftAt) ? { depositLeftAt: leftAt } : {}),
+    ...(isNumber(readAt) ? { emptyReadAt: readAt } : {}),
+    ...(isNumber(heldAt) ? { heldReadAt: heldAt } : {}),
     lastTickAt: job.lastTickAt ?? null,
     ...(isNumber(workedMs) ? { workedMs } : {}),
     claim:
@@ -551,6 +602,7 @@ function jobView(job: WorkerJob): WorkerJobView {
     ...(job.txs === undefined ? {} : { txs: job.txs }),
     ...(isNumber(refusals) && refusals > 0 ? { psmRefusals: refusals } : {}),
     ...(depositSeen === undefined ? {} : { depositSeen }),
+    ...(isNumber(priceWaitSince) ? { priceWaitSince } : {}),
     ...(conversion === undefined ? {} : { conversion }),
     ...(recovery === undefined ? {} : { recovery }),
   };
@@ -574,7 +626,8 @@ type WithdrawJob = {
   };
   leg?: { reading?: SwapStatusResult | null };
   txs?: WithdrawJobView["txs"];
-  /** A fiat sale's residue, once the provider was paid, or its whole key once it ended unpaid. */
+  /** A fiat sale's residue, once the provider was paid, or the whole key of a withdrawal that
+   *  ended with its funds still on it. */
   residue?: {
     amount?: unknown;
     returning?: unknown;
@@ -593,6 +646,7 @@ type WithdrawJob = {
   tier?: unknown;
   external?: unknown;
   feeRate?: unknown;
+  minLanding?: unknown;
   assetHubGenesis?: string;
   peopleGenesis?: string;
   peopleParaId?: number;
@@ -715,7 +769,7 @@ const railExpiryOf = (job: WorkerJob): number | null =>
   isNumber(job.depositExpiresAt) && job.depositExpiresAt > 0 ? job.depositExpiresAt : null;
 
 /** Today's `lastQuoteParams` for a source id: the rail and method of a Meld source, the chain and
- *  coin of a swap or direct source, the id itself otherwise. */
+ *  coin of a direct source, the id itself otherwise. */
 function displaySourceOf(sourceId: string): { chain: string; asset: string } {
   const route = routeOf(sourceId);
   if (route !== "crypto") return { chain: "Meld", asset: route === "bank" ? "Bank" : "Card" };
@@ -767,6 +821,7 @@ function handoffOf(job: WorkerJob): WorkerHandoffPayload | undefined {
     remoteFeeBuffer,
     keepNativeForFees,
     ...(isString(job.quotedDeposit) ? { quotedDeposit: job.quotedDeposit } : {}),
+    ...(job.exactClaim === true ? { exactClaim: true } : {}),
     ...route,
   };
 }
@@ -817,6 +872,7 @@ function withdrawHandoffOf(job: WithdrawJob): WithdrawalHandoffPayload | undefin
     landingHex: job.landingHex,
     rail,
     ...handoffSaleOf(sale),
+    ...(isBaseUnits(job.minLanding) ? { minLanding: job.minLanding } : {}),
     assetHubGenesis: job.assetHubGenesis,
     peopleGenesis: job.peopleGenesis,
     peopleParaId: job.peopleParaId,
@@ -1217,7 +1273,26 @@ export const useRequestsStore = defineStore("requests", () => {
       }
       const next = { ...reduced, rev: entry.record.rev + 1 };
       await commit(key, next, isCritical(entry.record, next));
+      if (lostDepositBack(entry.record, next)) void resumeLostDeposit(ref, next);
     });
+  }
+
+  /** A top-up whose deposit was lost sees it on its account again: the worker gave the job up, so
+   *  the hand-off is sent again, hosted, and the worker re-arms it to convert the deposit. */
+  async function resumeLostDeposit(ref: RequestRef, record: TopUpRecord): Promise<void> {
+    if (!isHosted() || record.handoff === undefined) return;
+    const key = requestRefKey(ref);
+    try {
+      const { getStorageWorkerManager } = await import("~~/lib/worker-rpc");
+      const sessionId = workerSessionId(effectiveSourceId(ref), ref.tradeN);
+      await sendHandoff(getStorageWorkerManager(), sessionId, record.handoff);
+      patchEntry(key, ({ handoffError: _cleared, ...sent }) => sent);
+    } catch (e) {
+      const handoffError = messageOf(e);
+      devLog("requests", `${key} could not re-arm the worker: ${handoffError}`, undefined, "warn");
+      patchEntry(key, (current) => ({ ...current, handoffError }));
+    }
+    syncJobPoll();
   }
 
   /** Notes on a top-up's record something no observation carries: the core slot it expects is
@@ -1415,6 +1490,13 @@ export const useRequestsStore = defineStore("requests", () => {
     const claimed = foregroundRecord.value?.claimed;
     return claimed === undefined ? null : BigInt(claimed);
   });
+  /** What the claim is registered for, while the top-up is claiming: the figure before the host
+   *  credits it. */
+  const registeredBase = computed(() => {
+    const record = foregroundRecord.value;
+    const amount = record?.status.kind === "claiming" ? record.claimAmount : undefined;
+    return amount === undefined ? null : BigInt(amount);
+  });
   /** True while a claim is in flight: the host's sheet is up, or the credit is being verified. */
   const claiming = computed(() =>
     foregroundRecord.value ? claimingOf(foregroundRecord.value) : false,
@@ -1502,23 +1584,34 @@ export const useRequestsStore = defineStore("requests", () => {
   // read final on the burner, the app follows its burner at each best and each finalized block.
   // The app is the early witness of the deposit, before or after a provider's word, and its own
   // finalized read confirms it. Hosted only; it ends once the deposit is final on the burner or
-  // the request moves past it, and a failed subscription is let go until the next sync
-  // re-subscribes.
+  // the request moves past it, and runs again for as long as the worker holds the deposit for the
+  // price. A failed subscription is tried again while its request stays on screen, after a wait
+  // that doubles with each failure in a row.
   let depositWatch: {
     key: RequestKey;
     unsubscribe: (() => void) | null;
     stopped: boolean;
   } | null = null;
+  /** The failures in a row of the watch on one request, and the try pending after the last. */
+  let depositRetry: {
+    key: RequestKey;
+    failures: number;
+    timer: ReturnType<typeof setTimeout> | null;
+  } | null = null;
   const foregroundAwaiting = (): boolean =>
     foregroundRecord.value?.status.kind === "awaiting-deposit";
-  /** The request on screen awaits its deposit, or has it seen but not yet final on the burner. */
+  /** The request on screen awaits its deposit, has it seen but not yet final on the burner, or
+   *  lost it to a fork: it may still land. Or its worker holds the deposit for the price: what
+   *  the account holds is what the buyer is offered. */
   function foregroundFollowsDeposit(): boolean {
     const record = foregroundRecord.value;
     if (record === null) return false;
     const { kind } = record.status;
     return (
       kind === "awaiting-deposit" ||
-      (kind === "deposit-seen" && record.observedAt?.["final-on-burner"] === undefined)
+      (kind === "deposit-seen" && record.observedAt?.["final-on-burner"] === undefined) ||
+      endedGone(record) ||
+      priceWaitSinceOf(record) !== undefined
     );
   }
   /** The tier a request's deposit arrives on, from what its record froze at quote time: it fixes
@@ -1537,11 +1630,20 @@ export const useRequestsStore = defineStore("requests", () => {
       if (depositWatch.key === key) return;
       stopDepositWatch();
     }
+    // A try still pending is owed no more: it was this start, or for a request no longer on screen,
+    // whose failures this one does not carry, even while that try loads the chain module.
+    if (depositRetry?.timer != null) {
+      clearTimeout(depositRetry.timer);
+      depositRetry.timer = null;
+    }
+    if (depositRetry !== null && depositRetry.key !== key) depositRetry = null;
     // Claimed before the subscription lands, so a second start while it is pending is a no-op.
     const watching = { key, unsubscribe: null as (() => void) | null, stopped: false };
     depositWatch = watching;
     const sourceId = effectiveSourceId(ref);
-    const failed = (e: unknown): void => {
+    // The subscription's own error is the chain client's; a subscribe that rejected failed before
+    // it, deriving the account or dialing, and a failed dial is not cached.
+    const failed = (e: unknown, fromClient: boolean): void => {
       if (watching.stopped) return;
       devLog(
         "requests",
@@ -1549,12 +1651,17 @@ export const useRequestsStore = defineStore("requests", () => {
         undefined,
         "warn",
       );
-      stopDepositWatch();
+      dropDepositWatch();
+      retryDepositWatch(key, fromClient);
     };
+    const clientFailed = (e: unknown): void => failed(e, true);
     // Only a change is observed, since the watch emits at every block; each finality on its own.
+    // Any reading shows the subscription alive, which ends its failures in a row.
     const last: Partial<Record<Finality, string>> = {};
     const changed = (finality: Finality, reading: string): boolean => {
-      if (watching.stopped || last[finality] === reading) return false;
+      if (watching.stopped) return false;
+      if (depositRetry?.key === key) depositRetry = null;
+      if (last[finality] === reading) return false;
       last[finality] = reading;
       return true;
     };
@@ -1581,7 +1688,7 @@ export const useRequestsStore = defineStore("requests", () => {
                 ),
               );
             },
-            failed,
+            clientFailed,
           );
         }
         return live.watchTradeBurner(
@@ -1593,13 +1700,16 @@ export const useRequestsStore = defineStore("requests", () => {
               void observe(ref, chainReading(free, requestsNow(), finality));
             }
           },
-          failed,
+          clientFailed,
         );
       })
-      .then((unsubscribe) => {
-        if (watching.stopped) unsubscribe();
-        else watching.unsubscribe = unsubscribe;
-      }, failed);
+      .then(
+        (unsubscribe) => {
+          if (watching.stopped) unsubscribe();
+          else watching.unsubscribe = unsubscribe;
+        },
+        (e: unknown) => failed(e, false),
+      );
   }
   /** Starts the watch over again after a request took new terms: its token may have changed, and
    *  the balance it already read has to be read again against the new gate. */
@@ -1607,12 +1717,46 @@ export const useRequestsStore = defineStore("requests", () => {
     stopDepositWatch();
     syncDepositWatch();
   }
+  /** Stops the watch with any try pending, and forgets its failures. */
   function stopDepositWatch(): void {
+    clearDepositRetry();
+    dropDepositWatch();
+  }
+  /** Lets the subscription go, and nothing else. */
+  function dropDepositWatch(): void {
     if (depositWatch === null) return;
     const watching = depositWatch;
     depositWatch = null;
     watching.stopped = true;
     watching.unsubscribe?.();
+  }
+  function clearDepositRetry(): void {
+    if (depositRetry?.timer != null) clearTimeout(depositRetry.timer);
+    depositRetry = null;
+  }
+  /** Tries the watch on `key` again after its latest failure, while its request stays on screen.
+   *  From the second failure in a row on, when the client failed it, the Asset Hub client is
+   *  dialed afresh first: a client that died stays cached, and every try on it would fail the
+   *  same way. Other failures leave the client to the reads that share it. */
+  function retryDepositWatch(key: RequestKey, fromClient: boolean): void {
+    const failures = (depositRetry?.key === key ? depositRetry.failures : 0) + 1;
+    clearDepositRetry();
+    const wait = Math.min(DEPOSIT_WATCH_RETRY_MS * 2 ** (failures - 1), DEPOSIT_WATCH_RETRY_MAX_MS);
+    const retry: NonNullable<typeof depositRetry> = { key, failures, timer: null };
+    retry.timer = setTimeout(() => {
+      retry.timer = null;
+      if (failures < 2 || !fromClient) {
+        syncDepositWatch();
+        return;
+      }
+      void import("~~/lib/host-chain").then(({ evictChain, ASSET_HUB }) => {
+        // Stopped or started over while the module loaded: this try is no longer owed.
+        if (depositRetry !== retry) return;
+        evictChain(ASSET_HUB);
+        syncDepositWatch();
+      });
+    }, wait);
+    depositRetry = retry;
   }
   /** The watch follows the request on screen until its deposit is final on the burner, hosted,
    *  and not otherwise. */
@@ -1720,12 +1864,59 @@ export const useRequestsStore = defineStore("requests", () => {
     return "ok";
   }
 
+  /** Asks the worker to stop a top-up's job, and applies the job it left as the worker's word.
+   *  True when the job stopped: it waited for its deposit or held it on the price, with nothing
+   *  submitted, and the deposit is the buyer's to move. False when a conversion is out, which the
+   *  worker leaves running. Throws when the worker did not answer or its job could not be read. */
+  async function stopJob(ref: RequestRef): Promise<boolean> {
+    const sessionId = workerSessionId(effectiveSourceId(ref), ref.tradeN);
+    const { getStorageWorkerManager } = await import("~~/lib/worker-rpc");
+    await getStorageWorkerManager().call("cancelFunding", { sessionId });
+    // The worker stores the job before it answers.
+    const job = (await readWorkerJobs())[sessionId];
+    if (job === undefined) throw new Error(`the worker has no job ${sessionId} to read`);
+    const view = jobView(job);
+    await observe(ref, { source: "worker", at: requestsNow(), job: view });
+    return view.phase === "failed";
+  }
+
+  /** The stored job never sent the deposit on: its funding leg is not over, it prepared no submit,
+   *  and none is in a block or owed its answer. */
+  const sentNothingOn = (job: WorkerJob | undefined): boolean =>
+    job?.done === false &&
+    job.conversion == null &&
+    job.submitting == null &&
+    job.state?.xcmSubmitted === false &&
+    job.state.nonceAtSubmit == null;
+
+  /** Whether the buyer emptied the top-up's own account: a read within `CANCEL_CONFIRM_MS` found
+   *  nothing in any direct token, and the job read after it still sent nothing on, since the
+   *  worker stores a submit before it leaves. A read that failed or did not answer leaves that
+   *  unknown: not emptied. */
+  async function depositTakenBack(ref: RequestRef, sessionId: string): Promise<boolean> {
+    const sourceId = effectiveSourceId(ref);
+    const read = await bounded("the deposit read", CANCEL_CONFIRM_MS, async () => {
+      const { readDirectTradeBurner } = await import("~~/lib/coinage-live");
+      return readDirectTradeBurner(sourceId, ref.tradeN, depositRouteOf(ref));
+    });
+    if (!read.ok) {
+      devLog("requests", `retry goes on: ${read.reason}`, undefined, "warn");
+      return false;
+    }
+    if (read.value.held !== 0n || read.value.stray !== null) return false;
+    return sentNothingOn((await readWorkerJobs())[sessionId]);
+  }
+
   /** A user retry: only a recoverably failed record whose failure the worker's job, or core's
    *  own failed witness, confirms is moved back into the pipeline. A failure the job confirms
    *  first has the stored hand-off re-sent, hosted: the deposit is in, and the worker re-arms a
    *  failed job on a re-sent hand-off; left alone, its next read would fail the record again. A
-   *  hand-off that could not be sent is noted on the entry and the record stays failed. The job
-   *  poll runs again once the record moves. */
+   *  direct deposit's is sent with a fresh deposit window: the worker re-arms the job on the
+   *  hand-off's own, and past the stored one it would end a wait on the price at once. A hand-off
+   *  that could not be sent is noted on the entry and the record stays failed. The job poll runs
+   *  again once the record moves. A direct deposit that failed in its conversion with nothing sent
+   *  on has its account read first: found empty, nothing is re-sent, since the worker would wait
+   *  out a whole deposit window for money the buyer took back, and the top-up ends as expired. */
   async function retry(ref: RequestRef): Promise<boolean> {
     const record = get(ref);
     if (
@@ -1745,7 +1936,8 @@ export const useRequestsStore = defineStore("requests", () => {
       (job.failure === "shortfall" ||
         job.failure === "timeout" ||
         job.failure === "claim" ||
-        job.failure === "held");
+        job.failure === "held" ||
+        pausedOnPrice(record));
     if (!confirmedByJob && record.witnesses.core?.phase !== "failed") {
       devLog(
         "requests",
@@ -1757,10 +1949,23 @@ export const useRequestsStore = defineStore("requests", () => {
     }
     if (confirmedByJob && isHosted()) {
       const key = requestRefKey(ref);
+      if (
+        isDirectDeposit(record) &&
+        record.failure?.step === "swap" &&
+        sentNothingOn(job) &&
+        (await depositTakenBack(ref, sessionId))
+      ) {
+        devLog("requests", `retry for ${key} found its deposit taken back`, undefined, "warn");
+        await observe(ref, { source: "user", at: requestsNow(), event: "deposit-taken-back" });
+        return false;
+      }
       try {
         if (record.handoff === undefined) throw new Error("the record has no stored hand-off");
+        const handoff = isDirectDeposit(record)
+          ? withFreshDepositWindow(record.handoff, record.route, requestsNow())
+          : record.handoff;
         const { getStorageWorkerManager } = await import("~~/lib/worker-rpc");
-        await sendHandoff(getStorageWorkerManager(), sessionId, record.handoff);
+        await sendHandoff(getStorageWorkerManager(), sessionId, handoff);
         patchEntry(key, ({ handoffError: _cleared, ...sent }) => sent);
       } catch (e) {
         const handoffError = messageOf(e);
@@ -2092,9 +2297,10 @@ export const useRequestsStore = defineStore("requests", () => {
 
   /** The user's switch of a withdrawal the PSM will not redeem to the pool: the worker's job sells
    *  the CASH on its Asset Hub account through the pool instead, for the same stable, and is
-   *  re-armed. The hand-off keeps its sale: the CASH left People under it, and the worker refuses
-   *  a changed tier. Only a `held` failure admits it. */
-  async function switchWithdrawalToPool(ref: RequestRef): Promise<boolean> {
+   *  re-armed. The hand-off is kept as it is: the CASH left People under its sale, and the worker
+   *  refuses a changed tier. The worker alone holds the pool to `minLanding`, the least of the
+   *  figure the user was shown for the switch. Only a `held` failure admits it. */
+  async function switchWithdrawalToPool(ref: RequestRef, minLanding: bigint): Promise<boolean> {
     const record = get(ref);
     if (
       record === undefined ||
@@ -2106,7 +2312,7 @@ export const useRequestsStore = defineStore("requests", () => {
     }
     if (isHosted()) {
       const told = await tellWithdrawWorker(ref, "pool switch", (live, worker, sessionId) =>
-        live.switchWithdrawToPool(worker, sessionId),
+        live.switchWithdrawToPool(worker, sessionId, minLanding),
       );
       if (!told) return false;
     }
@@ -2664,6 +2870,8 @@ export const useRequestsStore = defineStore("requests", () => {
     /** One bounded burner read, applied as the chain's observation; null when it failed. */
     async function probe(ref: RequestRef): Promise<{ address: string; free: bigint } | null> {
       const sourceId = effectiveSourceId(ref);
+      // Stamped when the read starts, as the worker stamps its own, so that the two compare.
+      const readAt = requestsNow();
       const read = await bounded(`burner read for ${sourceId}#${ref.tradeN}`, PROBE_BOUND_MS, () =>
         probeTradeBurner(sourceId, ref.tradeN, depositRouteOf(ref)),
       );
@@ -2671,7 +2879,7 @@ export const useRequestsStore = defineStore("requests", () => {
         devLog("requests", `${read.reason} (kept)`, undefined, "warn");
         return null;
       }
-      await observe(ref, chainReading(read.value.free, now));
+      await observe(ref, chainReading(read.value.free, readAt));
       return read.value;
     }
 
@@ -2838,12 +3046,12 @@ export const useRequestsStore = defineStore("requests", () => {
 
   /** Reconcile step 6: the worker is handed every open request it lost, off screen only. The
    *  pass waits for the worker's heartbeat once, up to `WORKER_READY_MS`, and skips every send
-   *  when it never comes. A job it has no record of gets the request's stored hand-off as it is;
-   *  a job it expired after the buyer paid gets it with a fresh deadline, because the worker
-   *  keeps the hand-off's own; a legacy record without a hand-off builds one hosted world to
-   *  obtain it, stores it and lets the world go. Nothing here observes the record: the worker's
-   *  answer arrives with the next job read. A failure is noted on the entry and the next
-   *  reconcile tries again. */
+   *  when it never comes. A job it has no record of, or one that gave up a deposit now back,
+   *  gets the request's stored hand-off as it is; a job it expired after the buyer paid gets it
+   *  with a fresh deadline, because the worker keeps the hand-off's own; a legacy record without
+   *  a hand-off builds one hosted world to obtain it, stores it and lets the world go. Nothing
+   *  here observes the record: the worker's answer arrives with the next job read. A failure is
+   *  noted on the entry and the next reconcile tries again. */
   async function handOffLostRequests(now: number): Promise<void> {
     if (sandboxed.value) return;
     if (!isHosted()) return;
@@ -2933,9 +3141,7 @@ export const useRequestsStore = defineStore("requests", () => {
           } else {
             const stored = record.handoff ?? (await buildHandoff(record));
             const payload =
-              reason === "expired"
-                ? { ...stored, depositExpiresAt: now + depositWindowFor(record.route) }
-                : stored;
+              reason === "expired" ? withFreshDepositWindow(stored, record.route, now) : stored;
             await sendHandoff(worker, sessionId, payload);
           }
           patchEntry(key, ({ handoffError: _cleared, ...sent }) => sent);
@@ -3413,6 +3619,7 @@ export const useRequestsStore = defineStore("requests", () => {
     fundingError,
     claimStage,
     claimedBase,
+    registeredBase,
     claiming,
     handoffRefused,
     awaitingDeposit,
@@ -3430,6 +3637,7 @@ export const useRequestsStore = defineStore("requests", () => {
     meldAwaitingBuyer,
     leave,
     cancel,
+    stopJob,
     retry,
     requestRecoveryPayment,
     pickRecoveryToken,

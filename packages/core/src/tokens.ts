@@ -34,8 +34,9 @@ export interface TokenSpec {
   locationOnPeople?: XcmLocation;
   /** pallet-assets u32 id on Asset Hub, for the calls that still take one. */
   assetHubId?: number;
-  /** Chainflip egress asset name, when the rail can deliver it. */
-  chainflipAsset?: string;
+  /** The name the rails give the asset, after its Polkadot counterpart (`DOT` for the native on
+   *  any network), when a rail delivers it. */
+  railAsset?: string;
   /** The app's own name for the asset on Meld's rail, when Meld can deliver it. */
   meldAsset?: MeldAssetId;
   /** Meld destinationCurrencyCode, when Meld can deliver it: whatever the adapter currently names
@@ -49,7 +50,7 @@ export type TokenTable = Readonly<Record<"PAS" | "CASH" | "DOTUSD" | "USDT" | "U
 const RELAY_NATIVE: XcmLocation = { parents: 1, interior: { type: "Here" } };
 
 /** A pallet-assets asset as Asset Hub keys it: local, so parents 0; pallet 50 is Assets. */
-function assetHubLocal(assetId: number): XcmLocation {
+export function assetHubAssetLocation(assetId: number): XcmLocation {
   return {
     parents: 0,
     interior: {
@@ -87,7 +88,7 @@ export const TOKENS = {
     location: RELAY_NATIVE,
     locationOnPeople: RELAY_NATIVE,
     // Both rails name the native after its Polkadot counterpart.
-    chainflipAsset: "DOT",
+    railAsset: "DOT",
     meldAsset: "dot@assethub",
     get meldCurrencyCode(): string {
       return meldCodeOf("dot@assethub");
@@ -97,7 +98,7 @@ export const TOKENS = {
     symbol: "CASH",
     decimals: 6,
     assetHubId: UNDERLYING_ASSET_ID,
-    location: assetHubLocal(UNDERLYING_ASSET_ID),
+    location: assetHubAssetLocation(UNDERLYING_ASSET_ID),
     locationOnPeople: UNDERLYING_ON_PEOPLE,
   },
   // The same asset seen from the deposit side: what a buyer sends to the burner on Asset Hub,
@@ -107,15 +108,15 @@ export const TOKENS = {
     symbol: "dotUSD",
     decimals: 6,
     assetHubId: UNDERLYING_ASSET_ID,
-    location: assetHubLocal(UNDERLYING_ASSET_ID),
+    location: assetHubAssetLocation(UNDERLYING_ASSET_ID),
     locationOnPeople: UNDERLYING_ON_PEOPLE,
   },
   USDT: {
     symbol: "USDT",
     decimals: 6,
     assetHubId: 1984,
-    location: assetHubLocal(1984),
-    chainflipAsset: "USDT",
+    location: assetHubAssetLocation(1984),
+    railAsset: "USDT",
     meldAsset: "usdt@assethub",
     get meldCurrencyCode(): string {
       return meldCodeOf("usdt@assethub");
@@ -125,7 +126,7 @@ export const TOKENS = {
     symbol: "USDC",
     decimals: 6,
     assetHubId: 1337,
-    location: assetHubLocal(1337),
+    location: assetHubAssetLocation(1337),
     meldAsset: "usdc@assethub",
     get meldCurrencyCode(): string {
       return meldCodeOf("usdc@assethub");

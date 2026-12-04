@@ -1,8 +1,10 @@
-import type { TopUpRecord } from "../requests/model";
+import { isDirectDeposit, type TopUpRecord } from "../requests/model";
+import { directDepositDropped } from "../requests/views";
 import type { TimelineFailure } from "./failure";
 import { timelineView } from "./model";
 import { earlierFact } from "./observed";
 import {
+  depositLeftOf,
   depositOnBurner,
   polkadotFailure,
   polkadotMilestones,
@@ -11,6 +13,7 @@ import {
   polkadotText,
   workerTickAt,
 } from "./polkadot";
+import { priceWaitStage, type PriceWaitStage } from "./price";
 import { recoveryPrompt, type RecoveryPrompt } from "./recovery";
 import {
   delay,
@@ -31,6 +34,8 @@ export interface TopUpTimeline {
   readonly failure?: TimelineFailure;
   /** Present while the Cash is in People's trap: what the journey offers to get it back. */
   readonly recovery?: RecoveryPrompt;
+  /** Present from when the timeline says the price moved, while the conversion waits on it. */
+  readonly priceWait?: Exclude<PriceWaitStage, "quiet">;
   /** The provider sent the funds, they are not seen yet, and the reads are fresh. */
   readonly awaitingSentFunds?: boolean;
 }
@@ -61,11 +66,27 @@ function failedAt({ status }: TopUpRecord): number | undefined {
   return status.kind === "failed" || status.kind === "expired" ? status.at : undefined;
 }
 
+/** A request still waiting for its deposit and not yet asking for it again: for a direct deposit
+ *  a fork took, the time its transfer can still land again. */
+const inResendWait = (record: TopUpRecord, now: number): boolean =>
+  record.status.kind === "awaiting-deposit" && !directDepositDropped(record, now);
+
 /** The provider's milestones, with Sent at the provider's report or the deposit on the burner,
- *  whichever came first: money on the burner shows the provider sent it. */
-function providerMilestones(record: TopUpRecord, route: TimelineRoute): ProviderMilestones {
+ *  whichever came first: money on the burner shows the provider sent it. A deposit a fork took
+ *  back off the burner was sent all the same; a direct deposit has no other word for it, until it
+ *  is asked for again, when the timeline closes on the deposit screen, or ends as one never
+ *  sent. */
+function providerMilestones(
+  record: TopUpRecord,
+  route: TimelineRoute,
+  now: number,
+): ProviderMilestones {
   const milestones = route.milestones(record);
-  return { ...milestones, sent: earlierFact(milestones.sent, depositOnBurner(record)) };
+  // A direct deposit counts as sent only while the dropped transfer can still land.
+  const sentStill = !isDirectDeposit(record) || inResendWait(record, now);
+  const left = sentStill ? depositLeftOf(record) : undefined;
+  const sent = earlierFact(milestones.sent, depositOnBurner(record)) ?? left;
+  return { ...milestones, sent };
 }
 
 /** The failure of a top-up whose `failed` milestone is red. */
@@ -81,14 +102,18 @@ export function topUpTimeline(
   route: TimelineRoute,
   { now, watchingSince, locale, previous, sentUnseenMs = 0 }: TopUpTimelineOptions,
 ): TopUpTimeline | undefined {
+  const priceWait = priceWaitStage(record, now);
+  const priceMoved = priceWait === "trying" || priceWait === "choosing";
   const view = timelineView(TOP_UP_TIMELINE, {
-    reached: { ...providerMilestones(record, route), ...polkadotMilestones(record) },
+    reached: { ...providerMilestones(record, route, now), ...polkadotMilestones(record) },
     phase: (index) =>
       isProviderPhase(index)
         ? route.phase(record, index)
         : polkadotPhase(record, polkadotPhaseOf(index), {
             seenExpectedMs: route.seenExpectedMs,
             sentUnseenMs,
+            priceMoved,
+            now,
           }),
     failedAt: failedAt(record),
     now,
@@ -116,12 +141,13 @@ export function topUpTimeline(
   const state = { delayed: view.state === "delayed", now, locale };
   const text = providerPhase
     ? route.text(record, view.phase, state)
-    : polkadotText(record, polkadotPhaseOf(view.phase), state);
+    : polkadotText(record, polkadotPhaseOf(view.phase), { ...state, priceMoved });
   const reconnecting = now - Math.max(lastReadAt, watchingSince) > RECONNECT_AFTER_MS;
   return {
     view,
     message: text.message,
     detail: reconnecting ? "Trying to reconnect" : text.detail,
+    ...(priceMoved ? { priceWait } : {}),
     ...(view.phase === 2 && !reconnecting && depositOnBurner(record) === undefined
       ? { awaitingSentFunds: true }
       : {}),
