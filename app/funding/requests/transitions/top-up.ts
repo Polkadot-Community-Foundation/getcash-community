@@ -7,13 +7,18 @@ import {
   CONVERTING_STEP_ORDER,
   DEPOSIT_EXPIRED_REASON,
   FUNDING_HELD_REASON,
+  FUNDING_PAUSED_REASON,
   PROVISIONAL_REVERT_MS,
+  SIGHTING_DROPPED_AFTER_MS,
   buyerPaid,
+  depositGone,
   directDepositGate,
   paymentWatchUntil,
   isConvertingStep,
   isDirectDeposit,
   isTerminal,
+  pausedOnPrice,
+  priceWaitSinceOf,
   rankOf,
   seenOnBurner,
   type ConvertingStep,
@@ -32,7 +37,6 @@ import {
   burnerFinal,
   burnerSighted,
   burnerSightingRetracted,
-  chainflipObserved,
   statusObserved,
   workerObserved,
 } from "../facts";
@@ -45,10 +49,16 @@ type UserObservation = Extract<Observation, { source: "user" }>;
 type HostObservation = Extract<Observation, { source: "host" }>;
 type ProviderResult = Extract<Observation, { source: "provider"; result: unknown }>;
 /** The fields a positive money observation clears from a record it resurrects, the mismatch a
- *  Polkadot deposit drops once it is settled one way or the other, and the early claim word a
- *  retry drops. */
+ *  Polkadot deposit drops once it is settled one way or the other, and the early claim word and
+ *  the claim's amount a retry drops. */
 type ClearedField =
-  "cancelledAt" | "failureReason" | "refunded" | "failure" | "depositMismatch" | "creditedAt";
+  | "cancelledAt"
+  | "failureReason"
+  | "failure"
+  | "depositMismatch"
+  | "creditedAt"
+  | "claimAmount"
+  | "depositDroppedAt";
 
 const EXPIRED_FAILURE: RequestFailure = {
   kind: "expired",
@@ -115,6 +125,10 @@ function without(record: TopUpRecord, fields: readonly ClearedField[]): TopUpRec
   return copy;
 }
 
+/** Money read on the account again: a sighting the app took back no longer stands as gone. */
+const undropped = (record: TopUpRecord): TopUpRecord =>
+  record.depositDroppedAt === undefined ? record : without(record, ["depositDroppedAt"]);
+
 const earliest = (funded: number | undefined, at: number): number =>
   funded === undefined ? at : Math.min(funded, at);
 
@@ -140,6 +154,8 @@ function moneySeen(
   assurance: Assurance,
   via: DepositSeenVia,
 ): TopUpRecord {
+  // The provider's word that the buyer paid says nothing new about a deposit that left.
+  if (!seenOnBurner(via) && depositGone(record)) return record;
   const { status } = record;
   if (status.kind === "deposit-seen") {
     if (status.assurance !== "provisional" || assurance !== "finalized") return record;
@@ -147,11 +163,40 @@ function moneySeen(
   }
   if (rankOf(record) !== 0) return record;
   const seen: TopUpRecord = {
-    ...without(record, ["cancelledAt", "failureReason", "refunded", "failure"]),
+    ...without(record, ["cancelledAt", "failureReason", "failure"]),
     status: { kind: "deposit-seen", at, assurance, via },
     funded: earliest(record.funded, at),
   };
   return seenOnBurner(via) ? burnerSighted(seen, at) : seen;
+}
+
+/** The deposit left the best chain, after the worker took it: its sightings go, and a request
+ *  waits for it again, from the claim too, which the worker says only while it holds no claim.
+ *  Not one the app read final on the account, which no fork takes, nor one the app's latest read
+ *  of the account at the best block found there after `since`, which is the deposit back. `since`
+ *  is the later of when it left and the worker's last read of the account empty, or for a sighting
+ *  the worker never counted, a minute before that read. */
+function depositLeft(record: TopUpRecord, since: number): TopUpRecord {
+  if (record.observedAt?.["final-on-burner"] !== undefined) return record;
+  const latest = record.witnesses.chain?.best;
+  if (latest !== undefined && BigInt(latest.burnerNative) > 0n && latest.at > since) return record;
+  const { depositInBlock: _taken, ...rest } = burnerSightingRetracted(record);
+  const { kind } = record.status;
+  return kind === "deposit-seen" || kind === "converting" || kind === "claiming"
+    ? { ...rest, status: { kind: "awaiting-deposit" } }
+    : rest;
+}
+
+/** The app's own sighting of the deposit on the account, which the worker never counted and so
+ *  never reports gone, taken back as `depositLeft` takes back one it did: when the account read
+ *  empty at `since`, after the sighting, and nothing the app read there since says otherwise. */
+function sightingDropped(record: TopUpRecord, since: number): TopUpRecord {
+  const { status } = record;
+  if (status.kind !== "deposit-seen" || status.via !== "chain" || status.at > since) return record;
+  const dropped = depositLeft(record, since);
+  return dropped.status.kind === "awaiting-deposit"
+    ? { ...dropped, depositDroppedAt: status.at }
+    : record;
 }
 
 function failed(record: TopUpRecord, at: number, failure: RequestFailure): TopUpRecord {
@@ -267,7 +312,7 @@ function applyCoreState(record: TopUpRecord, at: number, state: PaymentState): T
       };
     }
     case "swapping": {
-      let seen = chainflipObserved(next, state, at);
+      let seen = next;
       // Core's view of the rail counts only while no provider poll has reported.
       if (seen.witnesses.provider === undefined) {
         const rail = mergeRail(
@@ -287,21 +332,12 @@ function applyCoreState(record: TopUpRecord, at: number, state: PaymentState): T
     case "done":
       return next.status.kind === "settled" ? next : settled(next, at);
     case "failed": {
-      const refundLike =
-        state.failure.kind === "refunded" || state.failure.kind === "refund-failed";
-      const refunded = refundLike ? true : next.refunded;
-      const failure: RequestFailure = {
-        ...state.failure,
-        step: stepLeft(rankOf(record)),
-        ...(refunded === undefined ? {} : { refunded }),
-        ...(state.refund === undefined ? {} : { refund: state.refund }),
-      };
-      const detailed: TopUpRecord = {
-        ...next,
-        failure,
-        failureReason: failure.message,
-        ...(refunded === undefined ? {} : { refunded }),
-      };
+      // Core's window says nothing of a deposit that left with a fork: the worker waits for it
+      // from when it left, and ends the request itself.
+      const windowClosed = state.failure.kind === "stale" || state.failure.kind === "expired";
+      if (windowClosed && depositGone(record)) return next;
+      const failure: RequestFailure = { ...state.failure, step: stepLeft(rankOf(record)) };
+      const detailed: TopUpRecord = { ...next, failure, failureReason: failure.message };
       // A non-recoverable failure past deposit-seen only updates the detail: the money leg is
       // the worker's to fail.
       if (atSideExit(record) || (rankOf(record) > 1 && !state.failure.recoverable)) {
@@ -318,7 +354,7 @@ function applyCoreClaim(record: TopUpRecord, claimed: string | undefined): TopUp
   return claimed !== undefined && record.claimed === undefined ? { ...record, claimed } : record;
 }
 
-/** The amount a claim credited, or undefined when the worker recorded none. */
+/** A claim's amount, or undefined when the worker recorded none. */
 function claimedAmount(amount: string | undefined): string | undefined {
   return amount !== undefined && amount !== "" && BigInt(amount) > 0n ? amount : undefined;
 }
@@ -329,6 +365,8 @@ function workerWitness(job: WorkerJobView, at: number): Witnesses["worker"] {
     phase: job.phase,
     done: job.done,
     fundsSeenAt: job.fundsSeenAt,
+    ...(job.depositLeftAt === undefined ? {} : { depositLeftAt: job.depositLeftAt }),
+    ...(job.priceWaitSince === undefined ? {} : { priceWaitSince: job.priceWaitSince }),
     lastTickAt: job.lastTickAt,
     at,
     ...(job.workedMs === undefined ? {} : { workedMs: job.workedMs }),
@@ -350,8 +388,28 @@ function applyWorker(record: TopUpRecord, at: number, job: WorkerJobView | null)
     job,
     at,
   );
-  // A job that saw funds is a money observation whatever its phase says (3.2, rule 3).
-  if (job.fundsSeenAt !== null) next = moneySeen(next, job.fundsSeenAt, "finalized", "worker");
+  // A job that saw funds is a money observation whatever its phase says. It stands as final: the
+  // worker acts on it, at the best block, and says so when a fork takes it away again. A sighting
+  // of the deposit on the account counts as it back only when it is newer than the worker's own
+  // last read of the account empty. Older, a fork took that block too.
+  if (job.depositLeftAt !== undefined) {
+    next = depositLeft(next, Math.max(job.depositLeftAt, job.emptyReadAt ?? 0));
+  }
+  // The worker reports gone only a deposit it counted. One it never did, the app's sighting
+  // alone, goes when the worker's latest read found the account empty a minute after it, past
+  // any lag between their views of the chain; and is back when its latest read found money
+  // there, of any amount, as the worker counts a deposit back.
+  const { emptyReadAt, heldReadAt } = job;
+  const readEmpty =
+    emptyReadAt !== undefined && (heldReadAt === undefined || emptyReadAt > heldReadAt);
+  if (job.fundsSeenAt === null && readEmpty) {
+    next = sightingDropped(next, emptyReadAt - SIGHTING_DROPPED_AFTER_MS);
+  }
+  if (heldReadAt !== undefined && !readEmpty) next = undropped(next);
+  // A sighting from before the buyer took the deposit back is of money no longer there.
+  if (job.fundsSeenAt !== null && job.fundsSeenAt > (next.depositTakenBackAt ?? 0)) {
+    next = moneySeen(undropped(next), job.fundsSeenAt, "finalized", "worker");
+  }
   // The host's early word: every mint is in a block. Kept through a reorg or a further attempt;
   // only a retry after a failure drops it.
   const { claim } = job;
@@ -362,6 +420,14 @@ function applyWorker(record: TopUpRecord, at: number, job: WorkerJobView | null)
     next.creditedAt === undefined
   ) {
     next = { ...next, creditedAt: claim.at };
+  }
+  // What the claim in flight is registered for: a later attempt's amount replaces it.
+  const registered =
+    job.phase !== "failed" && (claim?.phase === "registering" || claim?.phase === "claiming")
+      ? claimedAmount(claim.amount)
+      : undefined;
+  if (registered !== undefined && registered !== next.claimAmount) {
+    next = { ...next, claimAmount: registered };
   }
   const rank = rankOf(next);
   if (job.claim?.phase === "claimed") {
@@ -403,8 +469,37 @@ function applyWorker(record: TopUpRecord, at: number, job: WorkerJobView | null)
         recoverable: true,
       });
     }
+    if (pausedOnPrice(next)) {
+      // The wait on the price stopped with the deposit still on the burner: recoverable, since a
+      // re-sent hand-off re-arms the job to go on waiting. The buyer reads the app's own words.
+      return failed(next, at, {
+        kind: "mint",
+        step: rank >= 3 ? "mint" : "swap",
+        message: FUNDING_PAUSED_REASON,
+        recoverable: true,
+      });
+    }
     if (job.failure === "expired" && rank === 0 && !buyerPaid(next)) {
       return expired(next, at);
+    }
+    // The deposit came, left the best chain and did not come back: the request ends however the
+    // provider counts it paid. Not once the deposit was seen on the account again since, which
+    // the hand-off the app then sends re-arms the job for. A direct deposit is the buyer's own
+    // transfer, which nothing sends again: its request was asking for a new one, and expires.
+    // The worker never counted a deposit the app took back, so its window closes as expired.
+    const lost =
+      job.failure === "deposit-lost" ||
+      (job.failure === "expired" && next.depositDroppedAt !== undefined);
+    if (lost && rank === 0 && next.observedAt?.["on-burner"] === undefined) {
+      if (isDirectDeposit(next)) return expired(next, at);
+      // An expired job's own words name its window, not the deposit that left.
+      const said = job.failure === "deposit-lost" ? job.lastError : undefined;
+      return failed(next, at, {
+        kind: "deposit-lost",
+        step: "deposit",
+        message: said ?? "the deposit did not come back",
+        recoverable: false,
+      });
     }
     return next;
   }
@@ -425,8 +520,7 @@ function applyWorker(record: TopUpRecord, at: number, job: WorkerJobView | null)
 
 function applyProviderResult(record: TopUpRecord, observation: ProviderResult): TopUpRecord {
   const { at, result } = observation;
-  // The record's own rail keeps its provider; a poll never rewrites it (a manual-rail record
-  // stays manual under a Chainflip-shaped failure report).
+  // The record's own rail keeps its provider; a poll never rewrites it.
   const rail = mergeRail(
     record.rail,
     railFromSwapStatus(record.rail.provider, result, at, observation.delayed),
@@ -457,15 +551,11 @@ function applyProviderResult(record: TopUpRecord, observation: ProviderResult): 
     (rankOf(next) === 0 || seenOnlyByProvider) &&
     !atSideExit(next)
   ) {
-    // A refund-like failure marks the record refunded, as core's own failure does.
-    const refundLike = rail.failure.kind === "refunded" || rail.failure.kind === "refund-failed";
-    const refunded = refundLike ? true : next.refunded;
-    return failed(refunded === undefined ? next : { ...next, refunded }, at, {
+    return failed(next, at, {
       kind: rail.failure.kind,
       step: "deposit",
       message: rail.failure.message,
       recoverable: false,
-      ...(refunded === undefined ? {} : { refunded }),
     });
   }
   return next;
@@ -515,16 +605,21 @@ function moneyOnBurner(record: TopUpRecord, { at, finality, via }: ChainObservat
 function applyChain(record: TopUpRecord, observation: ChainObservation): TopUpRecord {
   const { at, burnerNative, finality, block } = observation;
   const reading = { burnerNative, ...(block === undefined ? {} : { block }), at };
-  const next: TopUpRecord = {
+  const read: TopUpRecord = {
     ...witnessed(record, { chain: { ...record.witnesses.chain, [finality]: reading } }),
     confirmedAt: at,
   };
+  // Money on the account again, of any amount, as the worker counts it back.
+  const next = BigInt(burnerNative) > 0n ? undropped(read) : read;
   if (isDirectDeposit(next) && next.deposit !== undefined) {
     if (next.status.kind === "awaiting-deposit") return applyDirectReading(next, observation);
     // An ended one is not brought back by a balance short of the gate: the worker would not
-    // convert it, and the journey offers the way to take it back.
+    // convert it, and the journey offers the way to take it back. One whose deposit a fork took
+    // records what the buyer sent since, which its ending offers back only when it is there.
     const ended = next.status.kind === "expired" || next.status.kind === "cancelled";
-    if (ended && BigInt(burnerNative) < directDepositGate(next)) return next;
+    if (ended && BigInt(burnerNative) < directDepositGate(next)) {
+      return depositGone(next) ? applyDirectReading(next, observation) : next;
+    }
   }
   if (BigInt(burnerNative) > 0n) {
     if (next.status.kind === "settled") {
@@ -583,10 +678,11 @@ function applyClock(record: TopUpRecord, at: number): TopUpRecord {
   const next = witnessed(record, { clock: { at } });
   const { status, deadline } = next;
   const expirable =
-    status.kind === "awaiting-deposit" ||
-    (status.kind === "deposit-seen" &&
-      status.assurance === "provisional" &&
-      status.via === "chain");
+    (status.kind === "awaiting-deposit" ||
+      (status.kind === "deposit-seen" &&
+        status.assurance === "provisional" &&
+        status.via === "chain")) &&
+    !depositGone(next);
   /**
    * The bank transfer's clock is the payment watch, not its pay page.
    *
@@ -626,15 +722,22 @@ function applyUser(record: TopUpRecord, observation: UserObservation): TopUpReco
         record.failure?.step === "mint"
           ? { kind: "claiming", at }
           : { kind: "converting", at, step };
-      return { ...without(record, ["failure", "failureReason", "creditedAt"]), status };
+      return {
+        ...without(record, ["failure", "failureReason", "creditedAt", "claimAmount"]),
+        status,
+        retries: (record.retries ?? 0) + 1,
+      };
     }
     case "meld-submitted":
       return record.meldSubmittedAt === undefined ? { ...record, meldSubmittedAt: at } : record;
     case "deposit-skipped":
       return record.depositSkippedAt === undefined ? { ...record, depositSkippedAt: at } : record;
     case "deposit-accepted": {
-      // Only a request still on its deposit takes new terms; one that has moved on keeps its own.
-      if (record.status.kind !== "awaiting-deposit" || record.deposit === undefined) return record;
+      // Only a request still on its deposit, or one whose worker holds the deposit for the price,
+      // takes new terms; one that has moved on keeps its own.
+      const open =
+        record.status.kind === "awaiting-deposit" || priceWaitSinceOf(record) !== undefined;
+      if (!open || record.deposit === undefined) return record;
       const { terms } = observation;
       return without(
         {
@@ -649,6 +752,13 @@ function applyUser(record: TopUpRecord, observation: UserObservation): TopUpReco
         },
         ["depositMismatch"],
       );
+    }
+    case "deposit-taken-back": {
+      const { status } = record;
+      if (status.kind !== "failed" || !status.recoverable || record.failure?.step !== "swap") {
+        return record;
+      }
+      return { ...expired(record, at), depositTakenBackAt: at };
     }
     case "payment-requested": {
       // The purse is asked for the claim's fee: the attempt, its id and the fee's round are
@@ -678,8 +788,6 @@ function applyUser(record: TopUpRecord, observation: UserObservation): TopUpReco
       if (recovery.depositToken === observation.token) return record;
       return { ...record, recovery: { ...recovery, depositToken: observation.token } };
     }
-    case "channel-opened":
-    case "swap-opened":
     case "sale-unfundable":
       return record;
   }

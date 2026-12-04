@@ -21,7 +21,6 @@ function enter(keys: readonly FundingKey[]): string {
 
 describe("funding selection configuration", () => {
   it("defines the getcash routes and amount defaults", () => {
-    expect(fundingSelectorConfig.provider).toBe("getcash.dot");
     expect(fundingSelectorConfig.amount).toMatchObject({
       decimals: 2,
       initial: "",
@@ -230,7 +229,7 @@ describe("funding keypad", () => {
 describe("funding handoff", () => {
   it("recognizes only supported route names", () => {
     expect(isFundingRoute("crypto")).toBe(true);
-    expect(isFundingRoute("chainflip")).toBe(false);
+    expect(isFundingRoute("swap")).toBe(false);
   });
 
   it("creates a canonical immutable selection", () => {

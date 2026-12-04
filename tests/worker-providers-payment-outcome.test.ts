@@ -30,7 +30,7 @@ vi.mock("../worker/src/shared.js", async (importOriginal) => ({
 
 const KEY_HEX = `0x${"07".repeat(32)}`;
 const record = {
-  rail: "chainflip",
+  rail: "meld",
   tier: "psm",
   external: "USDT",
   feeRate: 5_000,
@@ -38,8 +38,8 @@ const record = {
   assetHubGenesis: "0xah",
 };
 const SEEN = { number: 7, hash: "0xseen" };
-/** The sweep's effect: the key holds none of the token. */
-const swept = (key: { free: bigint }) => key.free === 0n;
+/** The payment's effect, as the test reads it: the key holds none of the token. */
+const paidOut = (key: { free: bigint }) => key.free === 0n;
 
 describe("a payment seen in a best block", () => {
   let heads: Record<"best" | "finalized", bigint>;
@@ -62,7 +62,7 @@ describe("a payment seen in a best block", () => {
 
   const outcome = async () => {
     const { paymentOutcome } = await import("../worker/src/providers.js");
-    return paymentOutcome(record, SEEN, swept);
+    return paymentOutcome(record, SEEN, paidOut);
   };
 
   it("is what the finalized chain says of its block while it can say it, reading nothing more", async () => {

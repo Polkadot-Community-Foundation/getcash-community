@@ -7,6 +7,9 @@ import { fmtCashToCents } from "../../utils/cash";
 import type { FundingTopUpState } from "../top-ups";
 import {
   CONFIRMED_TTL_MS,
+  depositGone,
+  depositLeftAtOf,
+  isDirectDeposit,
   isFinished,
   paymentWatchUntil,
   rankOf,
@@ -101,9 +104,9 @@ export const fundsSeenOf = (record: TopUpRecord): boolean =>
 export const expiredFailure = (kind?: FailureKind): boolean =>
   kind === "expired" || kind === "stale";
 
-/** The list row's state, a running one worded by `label`. A cancelled record is never listed; it
- *  reads as failed so the type has a value. */
-export function rowStateOf(record: TopUpRecord, label: string): FundingTopUpState {
+/** The list row's state at `now`, a running one worded by `label`. A cancelled record is never
+ *  listed; it reads as failed so the type has a value. */
+export function rowStateOf(record: TopUpRecord, label: string, now: number): FundingTopUpState {
   const { status } = record;
   switch (status.kind) {
     case "settled":
@@ -115,10 +118,6 @@ export function rowStateOf(record: TopUpRecord, label: string): FundingTopUpStat
     case "failed":
     case "expired": {
       const reason = record.failure?.message ?? record.failureReason;
-      // A refund's own figures, for a journey reopened from history: without them it can say only
-      // that a refund happened, not how much came back or where to look for it.
-      const refunded = record.refunded === true;
-      const refund = record.failure?.refund;
       // The status is the rail's own word on an expiry; the failure's kind covers a record whose
       // status stayed `failed` because the expiry came back from core rather than the deadline.
       const expired = status.kind === "expired" || expiredFailure(record.failure?.kind);
@@ -129,15 +128,16 @@ export function rowStateOf(record: TopUpRecord, label: string): FundingTopUpStat
         ...(expired ? { expired: true } : {}),
         ...(credited === undefined ? {} : { creditedAmount: credited }),
         ...(reason === undefined ? {} : { reason }),
-        ...(refunded ? { refunded: true } : {}),
-        ...(refunded && refund?.amount ? { refundAmount: refund.amount } : {}),
-        ...(refunded && refund?.txRef ? { refundTxRef: refund.txRef } : {}),
       };
     }
     case "cancelled":
       return { kind: "failed", at: status.at, reason: "Cancelled" };
     case "awaiting-deposit":
-      return { kind: "awaiting-transfer", status: label };
+      // A deposit a fork took was sent: the journey waits for it, not the screen that asks for it.
+      // A direct one asked for again is awaited as any deposit is.
+      return depositGone(record) && !directDepositDropped(record, now)
+        ? { kind: "finishing", status: label }
+        : { kind: "awaiting-transfer", status: label };
     case "claiming":
       if (record.creditedAt !== undefined) {
         return {
@@ -189,6 +189,22 @@ export function meldAwaitingBuyerOf(record: TopUpRecord, now: number): boolean {
     status.kind === "deposit-seen" &&
     status.assurance === "provisional" &&
     (status.via === "rail" || status.via === "core")
+  );
+}
+
+/** How long a direct deposit a fork dropped is waited for before the buyer is asked to send it
+ *  again: past the lifetime most wallets sign a transfer with, so the first can no longer land. */
+export const DIRECT_RESEND_AFTER_MS = 10 * 60_000;
+
+/** A direct deposit the network dropped long enough ago that only a new transfer brings it: the
+ *  journey shows where to send it again. */
+export function directDepositDropped(record: TopUpRecord, now: number): boolean {
+  const leftAt = depositLeftAtOf(record);
+  return (
+    isDirectDeposit(record) &&
+    record.status.kind === "awaiting-deposit" &&
+    leftAt !== undefined &&
+    now - leftAt >= DIRECT_RESEND_AFTER_MS
   );
 }
 

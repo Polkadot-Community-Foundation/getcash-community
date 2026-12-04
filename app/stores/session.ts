@@ -6,22 +6,13 @@ import { computed, ref, shallowRef, watch } from "vue";
 import {
   NETWORK,
   TOKENS,
-  type ChainflipRail,
+  type FundingRail,
   type MeldAssetId,
   type PaymentState,
   type Quote,
   type SourceId,
   type TokenSpec,
 } from "@getsome/core";
-import {
-  ChainflipRequestError,
-  chainflipTokenOf,
-  egressFor,
-  SOURCE_CONFIG_BY_ID,
-  SourceMinimumNotMetError,
-  type ChainflipToken,
-} from "@getsome/chainflip";
-import type { RefundKey } from "@getsome/ephemeral";
 import {
   createManualRail,
   NoCashTransferError,
@@ -30,19 +21,25 @@ import {
   PSM_EXTERNAL,
   recordedRoute,
   type ConversionRoute,
+  type DepositValue,
   type FundingStep,
 } from "@getsome/funding";
 import { depositWindowFor } from "../funding/config";
 import { formatFundingAmount } from "../funding/selection";
 import {
+  conversionRouteOf,
+  depositHeldOf,
   effectiveSourceId,
+  isDirectDeposit,
   isTopUp,
   railProviderOf,
   routeOf,
+  type DepositMismatchState,
   type TopUpRecord,
   type WorkerHandoffPayload,
 } from "../funding/requests/model";
 import type { DepositMismatch } from "../funding/deposit-mismatch";
+import { priceWaitStage, type HeldDeposit } from "../funding/timeline/price";
 import {
   createFakeMeldClient,
   createMeldClient,
@@ -75,12 +72,6 @@ import {
 import { requestRefKey, requestRefOf, type RequestRef } from "../utils/request-index";
 import { estimateSourceFromCash } from "~~/lib/demo-rates";
 import {
-  priceSourceLeg,
-  sourceMinimumOf,
-  sourcePriceOf,
-  type SourcePriceResult,
-} from "~~/lib/source-price";
-import {
   createMockCoinageSession,
   depositTokenOf,
   workerSessionId,
@@ -88,12 +79,7 @@ import {
 } from "~~/lib/coinage";
 import type { HostedCoinageWorld } from "~~/lib/coinage-live";
 import { isHosted } from "~~/lib/host-account";
-import type {
-  DepositValue,
-  FundingSizing,
-  PoolFundingSizing,
-  PsmFundingSizing,
-} from "~~/lib/funding-fees";
+import type { FundingSizing, PoolFundingSizing, PsmFundingSizing } from "~~/lib/funding-fees";
 import { isDemoBuild } from "../utils/demo";
 import { isMeldSourceId } from "../funding/source-ids";
 import { fmtCash, toCashBase } from "../utils/cash";
@@ -107,7 +93,7 @@ import {
   type DepositAsset,
 } from "~~/lib/config";
 import { requestCreated } from "../funding/requests/telemetry";
-import { useRequestsStore } from "./requests";
+import { useRequestsStore, withFreshDepositWindow } from "./requests";
 import { devLog } from "~~/lib/log";
 import { trackAction } from "~~/lib/telemetry";
 import { failureCauseOf, reportQuoteFailure, type QuoteRail } from "../funding/quote-failure";
@@ -134,17 +120,21 @@ function meldTokenOf(token: TokenSpec): MeldRailToken {
 type LiveQuote = { world: HostedCoinageWorld; quote: Quote };
 
 /** A Meld rail for one payment method. */
-type MeldMethodRail = { paymentMethodType: string; rail: ChainflipRail };
+type MeldMethodRail = { paymentMethodType: string; rail: FundingRail };
 
 /** A Meld quote on a route, with the region's corridor for that route's token and the country
  *  it was priced in. */
 type MeldRouteQuote = LiveQuote & { corridor: SupportedCorridor; country: string };
 
-/** What Chainflip answered for a hosted world built on a route: its quote, or that the purchase
- *  is under the source's floor. */
-type RouteQuote = { world: HostedCoinageWorld } & (
-  { quote: Quote } | { minimum: SourceMinimumNotMetError }
-);
+/** A deposit the buyer decides on: the token on the request's account and its base units, under a
+ *  key that changes with either. `mismatch` is absent for a top-up that waits on the price. */
+type DepositOffer = {
+  record: TopUpRecord;
+  key: string;
+  asset: string;
+  amount: string;
+  mismatch?: DepositMismatchState;
+};
 
 /** Persisted per request; enough to re-open it. */
 export interface ActiveFlowRecord {
@@ -178,8 +168,8 @@ export interface ActiveFlowRecord {
   meldSubmittedAt?: number;
   /** Timestamp of the claim. A settled record is kept as history; nothing drives or resumes it. */
   settledAt?: number;
-  /** Amount claimed, in base units. The claim sweeps the whole burner, so this can exceed the
-   *  typed amount. */
+  /** Amount claimed, in base units. More than the target can land on the burner and be claimed,
+   *  so this can exceed the typed amount. */
   claimed?: string;
   /** Meld fiat requests only: the adapter's funding-request id, used to resume the status poll
    *  after a reload. */
@@ -190,15 +180,6 @@ export interface ActiveFlowRecord {
    *  concluded journey names it, and a refund is theirs to trace. */
   meldServiceProvider?: string;
   failureReason?: string;
-  /** True when the failed swap was refunded to the request's own key. */
-  refunded?: boolean;
-  /** What actually came back, in the source asset's BASE units as the rail reports them (not a
-   *  decimal string — `formatSourceAmount` renders it), and the chain transaction that returned
-   *  it. Less than the deposit: the refund pays its own network fees. Both live on the request's
-   *  `refund` progress, so without them a journey reopened from history can say only that a refund
-   *  happened, not how much or where to look for it. */
-  refundAmount?: string;
-  refundTxRef?: string;
   /** Timestamp of the user's cancel. Marks a tombstone: hidden from every list, never driven,
    *  resurrected or deleted by the sweep. */
   cancelledAt?: number;
@@ -267,12 +248,6 @@ export interface QuotedView {
   mintFee?: string | null;
   /** The provider these terms came from ("TRANSAK"), not the aggregator in front of it. */
   provider?: string | null;
-  /** Live world only: what the rail must deliver to the burner, in `depositToken`'s base units:
-   *  the native on the pool tier, the stable on the stable tiers. */
-  nativeAmount: bigint | null;
-  /** The token `nativeAmount` is counted in, set with it and only when Chainflip can deliver that
-   *  token: the floors and the display price read it. A USDC deposit sets neither. */
-  depositToken?: ChainflipToken;
   sourceAsset: string | null;
   sourceChain: string | null;
 }
@@ -380,7 +355,6 @@ function meldQuotedView(raw: MeldQuoteRaw, sizing: FundingSizing): QuotedView {
     partnerFee: raw.provider.partnerFee ?? null,
     chainFee: meldChainFeeFiat(raw, sizing),
     mintFee: sizing.tier === "psm" ? meldMintFeeFiat(raw, sizing) : null,
-    nativeAmount: null,
     sourceAsset: null,
     sourceChain: null,
   };
@@ -399,7 +373,7 @@ export const useSessionStore = defineStore("session", () => {
   const lastState = shallowRef<PaymentState | null>(null);
   const amountHuman = ref("");
   const amountBase = ref<bigint | null>(null);
-  /** Pay method: crypto (Chainflip/manual) or a Meld fiat rail (card / bank). */
+  /** Pay method: crypto (a direct deposit on Asset Hub) or a Meld fiat rail (card / bank). */
   const method = ref<"crypto" | "card" | "bank">("crypto");
   /** Buyer's country for the Meld rail as an ISO code; null means the US default. */
   const meldCountry = ref<string | null>(null);
@@ -441,8 +415,6 @@ export const useSessionStore = defineStore("session", () => {
   const meldPayUrlPending = ref(false);
   /** Latched once the settled payment has been credited to the coinage leg. */
   let meldCredited = false;
-  /** The swap network's price for the selected source; `pending` while asking. */
-  const sourcePrice = shallowRef<SourcePriceResult | null>(null);
   const loading = ref(false);
   const resuming = ref(false);
   const faucetState = ref<"idle" | "funding" | "sent">("idle");
@@ -492,34 +464,6 @@ export const useSessionStore = defineStore("session", () => {
   );
   /** The on-screen request has its live session, so a cancel can clear the slot it holds. */
   const cancelReady = computed(() => live.value !== null || mock.value !== null);
-  /** Where a failed swap refunds the request on screen; null on the manual rail. */
-  const refundAddress = computed(() => (mock.value ?? live.value)?.refundAddress ?? null);
-  /** Reads the refund key from the world on demand. */
-  function revealRefundKey(): RefundKey | null {
-    return (mock.value ?? live.value)?.revealRefundKey() ?? null;
-  }
-
-  /**
-   * The recovery key for a request that is not on screen, re-derived from its own identity.
-   *
-   * For a refund opened out of history, where there is no world to ask. The host derives the same
-   * seed it did when the request was opened, so this is the key the rail was handed. Null off-host
-   * — a dev build has no entropy root, and the deck's scenes install a mock world instead.
-   */
-  async function recoverRefundKeyFor(sourceId: string, tradeN: number): Promise<RefundKey | null> {
-    if (!isHosted()) return null;
-    try {
-      const { probeRefundKey } = await import("~~/lib/coinage-live");
-      // A record's source id is a plain string on disk, and nothing narrows it here because the
-      // derivation fails closed on its own: an id with no refund chain, or one the source registry
-      // does not know, comes back null rather than deriving against the wrong chain.
-      return await probeRefundKey(sourceId as SourceId, tradeN);
-    } catch (e) {
-      devLog("coinage", "refund key recovery failed", e, "warn");
-      return null;
-    }
-  }
-
   /** The trade number the next mock request takes: one past the highest this source has a record
    *  for, so a browser session's requests never share a key. */
   function nextMockTradeN(sourceId: string): number {
@@ -530,30 +474,10 @@ export const useSessionStore = defineStore("session", () => {
     return highest + 1;
   }
 
-  /** Prices the selected source for this budget, in `depositToken`, in the background.
-   *  Epoch-guarded. */
-  function priceSelectedSource(
-    chain: string,
-    asset: string,
-    targetBaseUnits: bigint,
-    depositToken: ChainflipToken,
-    epoch: number,
-  ) {
-    const sourceId = sourceIdFor(chain, asset);
-    // A direct deposit has no swap to price: the manual rail's figure is the deposit itself.
-    if (sourceId === undefined || isDirectSourceId(sourceId)) return;
-    sourcePrice.value = { kind: "pending" };
-    const egress = egressFor(depositToken);
-    void priceSourceLeg({ sourceId, targetBaseUnits, egress }).then((result) => {
-      if (epoch === quoteEpoch) sourcePrice.value = result;
-    });
-  }
-
   function setAmount(human: string) {
     amountHuman.value = human;
     amountBase.value = toCashBase(human);
     quoted.value = null;
-    sourcePrice.value = null;
     quoteError.value = null;
     quoteOutOfRange.value = null;
     quoteAmountRejected.value = false;
@@ -603,8 +527,6 @@ export const useSessionStore = defineStore("session", () => {
     live.value = null;
     lastState.value = null;
     quoted.value = null;
-    // Cleared with the epoch bump: a `pending` set by the outgoing quote is never resolved.
-    sourcePrice.value = null;
     faucetState.value = "idle";
     foregroundRef = null;
     requests.leave();
@@ -708,7 +630,7 @@ export const useSessionStore = defineStore("session", () => {
     staleFlowMs: number,
     route: ConversionRoute,
     tradeN?: number,
-    rail?: ChainflipRail,
+    rail?: FundingRail,
     sourceId?: SourceId,
   ): Promise<HostedCoinageWorld | null> {
     // No account lookup: the burner comes from the host's entropy root and the claim credits
@@ -754,7 +676,7 @@ export const useSessionStore = defineStore("session", () => {
   }
 
   /**
-   * Asks the quote of the world being built on one route of a walk: the world with its quote, the
+   * Asks the quote of the world being built on a route: the world with its quote, the
    * failure with the world already let go, or null when a newer quote has superseded this one.
    */
   async function quoteLiveWorld(
@@ -779,10 +701,9 @@ export const useSessionStore = defineStore("session", () => {
    * The conversion tier a fresh quote is built on, decided once here and handed down: the rail
    * is built for the asset the tier delivers, and the world freezes the tier into the hand-off.
    * Nothing downstream decides again. `deposit` names the asset the buyer will send when the
-   * picker knows it; the fiat rails name none. A hosted Chainflip pick or Meld quote does not come
-   * here: each walks the ranked routes, in `runQuote` and `runMeldQuote`. The mock world runs over
-   * fakes with no PSM to ask, so outside the host the tier is the pool, fed with the stable the
-   * buyer picked.
+   * picker knows it; the fiat rails name none. A hosted Meld quote does not come here: it walks
+   * the ranked routes in `runMeldQuote`. The mock world runs over fakes with no PSM to ask, so
+   * outside the host the tier is the pool, fed with the stable the buyer picked.
    */
   async function chooseQuoteRoute(
     amount: bigint,
@@ -936,6 +857,7 @@ export const useSessionStore = defineStore("session", () => {
           settleAmount,
           remoteFeeBuffer: sizing.remoteFeeBuffer,
           keepNativeForFees: sizing.keepNativeForFees,
+          keepAliveNative: sizing.keepAliveNative,
         }),
       );
     } catch (e) {
@@ -1323,103 +1245,50 @@ export const useSessionStore = defineStore("session", () => {
     loading.value = true;
     devLog("coinage", `quoting in the ${isHosted() ? "LIVE (hosted)" : "MOCK (browser)"} world`);
     try {
-      // A direct Polkadot pick names the token it deposits; a Chainflip pick leaves the route to
-      // the amount. Either way the world runs under the pick's own source.
+      // A direct Polkadot pick names the token it deposits, and the world runs under the pick's
+      // own source. No other pair has a source to quote.
       const sourceId = sourceIdFor(chain, asset);
-      if (!sourceId) {
+      if (!isDirectSourceId(sourceId)) {
         loading.value = false;
         return;
       }
-      const direct = isDirectSourceId(sourceId) ? sourceId : null;
-      const deposit = direct === null ? undefined : depositAssetFor(direct);
+      const deposit = depositAssetFor(sourceId);
+      const route = await chooseQuoteRoute(amountBase.value, deposit);
+      if (epoch !== quoteEpoch) return;
       if (isHosted()) {
-        const { nextHostedTradeNumber, rankHostedRoutes } = await import("~~/lib/coinage-live");
-        // A direct pick's token has one route. A Chainflip pick asks Chainflip about each route
-        // the chain ranks until one can be quoted.
-        const routes =
-          direct === null
-            ? await step("route selection", 10_000, rankHostedRoutes(amountBase.value))
-            : [await chooseQuoteRoute(amountBase.value, deposit)];
-        if (epoch !== quoteEpoch) return;
+        const { nextHostedTradeNumber } = await import("~~/lib/coinage-live");
         const tradeN = await step(
           "trade number",
           10_000,
           nextHostedTradeNumber(sourceId, (n) => requests.hasTrace(sourceId, n)),
         );
-        // Every route is tried on this one number: building a world and asking its quote write
-        // neither a flow slot nor a record, so a world let go leaves no request behind.
-        let refusal: unknown;
-        const pick = await pickRoute<RouteQuote | null>(routes, async (route) => {
-          const asked = await quoteLiveWorld(
-            epoch,
-            createLiveWorld(epoch, depositWindowFor("crypto"), route, tradeN, undefined, sourceId),
-          );
-          // Quoted, or superseded by a newer quote: either way nothing further is asked.
-          if (asked === null || "quote" in asked) return { kind: "accepted", value: asked };
-          // Chainflip can refuse, on a floor, a pair or an outage, and the world and its burner
-          // are let go. The floor is on the buyer's token, the same on every route, so it ends the
-          // walk as an answer; an outage ends it as a failure.
-          const { world, error: e } = asked;
-          if (e instanceof SourceMinimumNotMetError) {
-            return { kind: "accepted", value: { world, minimum: e } };
-          }
-          if (e instanceof ChainflipRequestError && e.outage) throw e;
-          refusal ??= e;
-          return { kind: "refused", reason: e instanceof Error ? e.message : String(e) };
-        });
-        if (pick.kind !== "picked") throw refusal;
-        const { route, value } = pick;
-        if (value === null) return;
-        const { world } = value;
+        const asked = await quoteLiveWorld(
+          epoch,
+          createLiveWorld(epoch, depositWindowFor("crypto"), route, tradeN, undefined, sourceId),
+        );
+        if (asked === null) return;
+        if ("error" in asked) throw asked.error;
+        const { world, quote } = asked;
         if (epoch !== quoteEpoch) {
           world.dispose();
           return;
         }
-        const depositToken = chainflipTokenOf(depositTokenOf(route));
-        if ("minimum" in value) {
-          const e = value.minimum;
-          devLog(
-            "coinage",
-            `quote: below the ${e.assetSymbol} floor (${e.minimumFormatted} ${e.assetSymbol}); this purchase needs ${e.neededFormatted}`,
-          );
-          // Under the source's floor is not an error to show: the picker greys the row, held
-          // against the budget the world sized before Chainflip was asked, and the other sources
-          // stay open.
-          quoted.value = {
-            send: e.neededFormatted,
-            symbol: e.assetSymbol,
-            nativeAmount: depositToken === undefined ? null : world.budget,
-            ...(depositToken === undefined ? {} : { depositToken }),
-            sourceAsset: asset,
-            sourceChain: chain,
-          };
-          sourcePrice.value = { kind: "minimum", minimum: sourceMinimumOf(e) };
-          return;
-        }
-        const { quote } = value;
         live.value = world;
         quoteFailures.value = 0;
         quoted.value = {
           send: quote.source.formatted,
           symbol: quote.source.assetSymbol,
-          nativeAmount: depositToken === undefined ? null : world.budget,
-          ...(depositToken === undefined ? {} : { depositToken }),
           sourceAsset: asset,
           sourceChain: chain,
         };
-        // The rail's own figure is the pay card's price; a direct deposit has no swap to price.
-        if (direct === null) sourcePrice.value = { kind: "price", price: sourcePriceOf(quote) };
       } else {
-        const route = await chooseQuoteRoute(amountBase.value, deposit);
-        if (epoch !== quoteEpoch) return;
         // Real pricing outside the host: the pool leg is a public chain read over a standalone
         // WebSocket. Skipped in node test runs; falls back to demo rates when the RPC is
         // unreachable. A stable deposit has nothing to read, the fakes take it one to one.
         let nativeAmount: bigint | null = null;
         let sizing: PoolFundingSizing | null = null;
         const settleForPricing = amountBase.value; // non-null: guarded at fetchQuote entry
-        const pricesNative = direct === null || depositAssetFor(direct) === "native";
-        if (typeof window !== "undefined" && settleForPricing !== null && pricesNative) {
+        if (typeof window !== "undefined" && settleForPricing !== null && deposit === "native") {
           try {
             const [
               { connectChain, ASSET_HUB },
@@ -1452,8 +1321,9 @@ export const useSessionStore = defineStore("session", () => {
                   settleAmount: settleForPricing,
                   remoteFeeBuffer: priced.remoteFeeBuffer,
                   keepNativeForFees: priced.keepNativeForFees,
+                  keepAliveNative: priced.keepAliveNative,
                   // A direct deposit carries its own headroom, as the hosted sizing does.
-                  ...(direct === null ? {} : { slippagePct: DIRECT_SLIPPAGE_PCT }),
+                  slippagePct: DIRECT_SLIPPAGE_PCT,
                 }))(),
             );
           } catch (e) {
@@ -1467,17 +1337,13 @@ export const useSessionStore = defineStore("session", () => {
           sourceId,
           tradeN: nextMockTradeN(sourceId),
           route,
-          // A direct source deposits to the mock burner itself, in the token picked, and a DOT
-          // deposit is sized by the pool read when it answered: the QR, the copy row and the
-          // record then carry one figure.
-          ...(direct === null
+          // The deposit goes to the mock burner itself, in the token picked, and a DOT deposit is
+          // sized by the pool read when it answered: the QR, the copy row and the record then
+          // carry one figure.
+          rail: createManualRail({ token: depositTokenOf(route) }),
+          ...(nativeAmount === null || sizing === null
             ? {}
-            : {
-                rail: createManualRail({ token: depositTokenOf(route) }),
-                ...(nativeAmount === null || sizing === null
-                  ? {}
-                  : { nativeBudget: nativeAmount, fundingSizing: sizing }),
-              }),
+            : { nativeBudget: nativeAmount, fundingSizing: sizing }),
         });
         await world.session.ready;
         const quote = await world.session.quote();
@@ -1487,27 +1353,12 @@ export const useSessionStore = defineStore("session", () => {
         }
         mock.value = world;
         quoteFailures.value = 0;
-        // The fake rail returns a fixed quote regardless of source, so a Chainflip pick shows a
-        // source-appropriate estimate. A direct pick shows the rail's own figure.
-        const cfg = SOURCE_CONFIG_BY_ID.get(sourceId);
-        const est =
-          direct === null && cfg && amountBase.value !== null
-            ? estimateSourceFromCash(amountBase.value, cfg.asset)
-            : null;
-        const depositToken = chainflipTokenOf(depositTokenOf(route));
         quoted.value = {
-          send: est ?? quote.source.formatted,
-          symbol: est && cfg ? cfg.asset : quote.source.assetSymbol,
-          nativeAmount,
-          ...(depositToken === undefined ? {} : { depositToken }),
-          sourceAsset: direct === null ? (est && cfg ? cfg.asset : null) : asset,
+          send: quote.source.formatted,
+          symbol: quote.source.assetSymbol,
+          sourceAsset: asset,
           sourceChain: chain,
         };
-        // The swap network's quote endpoint is public; it needs the pool figure above as its
-        // target.
-        if (nativeAmount !== null && direct === null) {
-          priceSelectedSource(chain, asset, nativeAmount, TOKENS.PAS, epoch);
-        }
       }
     } catch (e: unknown) {
       if (epoch !== quoteEpoch) return; // a newer quote owns the state now
@@ -1541,9 +1392,6 @@ export const useSessionStore = defineStore("session", () => {
     await quoting;
     const world = mock.value ?? live.value;
     if (!world || !quoted.value) return;
-    // The channel refunds to this request's own key on the source chain; a rail with no refund
-    // leg gets none.
-    const { refundAddress } = world;
     const startedAt = Date.now();
     // The request's identity for every record write from here on.
     foregroundRef = requestRefOf(world.sourceId, world.tradeN);
@@ -1554,7 +1402,7 @@ export const useSessionStore = defineStore("session", () => {
     sub = world.session.subscribe((state) => {
       observePaymentState(state, ref);
     });
-    await world.session.start(refundAddress === null ? {} : { refundAddress });
+    await world.session.start();
     // The slot exists, so the number is taken for good: the next request derives a fresh burner.
     await world.advanceTrade();
     await persistActiveFlow(startedAt);
@@ -1624,16 +1472,6 @@ export const useSessionStore = defineStore("session", () => {
   function sourceDisplayForRecord(): { sourceAmount: string; sourceSymbol: string } | null {
     const sourceSymbol = lastQuoteParams?.asset ?? quoted.value?.sourceAsset;
     if (!sourceSymbol) return null;
-    const priced = sourcePrice.value;
-    if (priced?.kind === "price") {
-      return { sourceAmount: priced.price.formatted, sourceSymbol };
-    }
-    if (priced?.kind === "minimum") {
-      return {
-        sourceAmount: `≈ ${priced.minimum.neededFormatted}`,
-        sourceSymbol: priced.minimum.assetSymbol,
-      };
-    }
     // A direct Polkadot pick is paid in the token the rail quoted: the figure is exact, not an
     // estimate.
     const picked = lastQuoteParams
@@ -1729,7 +1567,6 @@ export const useSessionStore = defineStore("session", () => {
               },
         handoff: await world.handoffPayload(),
         conversion: world.route,
-        refundAddress: world.refundAddress ?? undefined,
         status: { kind: "awaiting-deposit" },
         rail: {
           provider: railProviderOf(world.sourceId),
@@ -1907,7 +1744,6 @@ export const useSessionStore = defineStore("session", () => {
         partnerFee: record.sourcePartnerFee ?? null,
         chainFee: record.sourceChainFee ?? null,
         mintFee: record.sourceMintFee ?? null,
-        nativeAmount: null,
         sourceAsset: record.asset,
         sourceChain: record.chain,
       };
@@ -1915,7 +1751,7 @@ export const useSessionStore = defineStore("session", () => {
       /**
        * The browser has no host to derive this request's burner from, so there is no hosted world
        * to rebuild. A mock one under the record's own source and trade number gives the screens
-       * what they ask a world for — a cancel to perform, a refund key to reveal, a harness the
+       * what they ask a world for — a cancel to perform, a harness the
        * demo's Skip can credit — so a top-up opened from the list is as live off-host as it is
        * inside the app. Without this every row answered "Top-up unavailable", which was never
        * true: the record is right there, and the mock flow that wrote it persists the same shape.
@@ -2123,9 +1959,10 @@ export const useSessionStore = defineStore("session", () => {
       mock.value.harness.setSettlementBalance(amountBase.value);
   }
 
-  // A direct deposit that is not the one asked: the sheet's figures, Continue, and the key.
+  // A direct deposit the buyer decides on, one that is not the one asked or one the price no
+  // longer covers: its figures, Continue, and the key.
 
-  /** What the mismatch on screen converts to, and when it was priced; `route` is the route the
+  /** What the deposit on offer converts to, and when it was priced; `route` is the route the
    *  deposit takes if the buyer continues, and a null `value` means it cannot be converted. */
   const mismatchPrice = shallowRef<{
     key: string;
@@ -2135,38 +1972,62 @@ export const useSessionStore = defineStore("session", () => {
   } | null>(null);
   /** How long a price stays good for Continue; an older one is taken again first. */
   const MISMATCH_PRICE_FRESH_MS = 120_000;
-  const priceIsFresh = (key: string): boolean =>
-    mismatchPrice.value?.key === key &&
-    Date.now() - mismatchPrice.value.at < MISMATCH_PRICE_FRESH_MS;
+  const priceIsFresh = (key: string, now = Date.now()): boolean =>
+    mismatchPrice.value?.key === key && now - mismatchPrice.value.at < MISMATCH_PRICE_FRESH_MS;
   /** Continue is on its way. */
   const acceptingMismatch = ref(false);
-  /** Why the last Continue did not go through. */
+  /** Why the last Continue, or the last stop of a wait on the price, did not go through. */
   const mismatchError = ref<string | null>(null);
 
-  /** The mismatch on the request on screen, while it still waits for its deposit. */
-  const foregroundMismatch = computed(() => {
+  /** The request on screen is a direct deposit whose wait on the price is the buyer's to decide.
+   *  Read apart, so that the offer moves with the record and not with the second hand. */
+  const priceChoice = computed(() => {
     const record = requests.foregroundRecord;
-    const m = record?.depositMismatch;
-    if (!record || !m || requests.phase !== "awaiting-deposit" || !record.deposit) return null;
-    const key = `${requestRefKey(record.ref)}|${m.kind}|${m.asset}|${m.amount}`;
-    return { record, key, mismatch: m };
+    return (
+      record !== null &&
+      isDirectDeposit(record) &&
+      priceWaitStage(record, requests.tick) === "choosing"
+    );
+  });
+
+  /** The deposit on the request on screen that the buyer decides on: a mismatch, while the
+   *  request still waits for its deposit, or what the app last read on the account of a direct
+   *  deposit, once its wait on the price is the buyer's to decide. */
+  const foregroundOffer = computed<DepositOffer | null>(() => {
+    const record = requests.foregroundRecord;
+    if (!record?.deposit) return null;
+    const ref = requestRefKey(record.ref);
+    // A top-up that waits on the price took its deposit: a mismatch still on it is a past one.
+    if (priceChoice.value) {
+      const held = depositHeldOf(record);
+      if (held === undefined || held === 0n) return null;
+      const asset = record.deposit.assetSymbol;
+      return { record, key: `${ref}|price|${asset}|${held}`, asset, amount: held.toString() };
+    }
+    const m = record.depositMismatch;
+    if (!m || requests.phase !== "awaiting-deposit") return null;
+    const key = `${ref}|${m.kind}|${m.asset}|${m.amount}`;
+    return { record, key, asset: m.asset, amount: m.amount, mismatch: m };
   });
 
   /** A base-unit figure in a direct token, as the deposit screen writes it. */
   const formatDirect = (amount: string, asset: string): string =>
     formatFundingAmount(BigInt(amount), directTokenNamed(asset)?.token.decimals ?? CASH_DECIMALS);
 
-  /** What arrived on the request on screen that did not match, in any phase; the recovery guide
-   *  names it after the request has ended too. */
+  /** What is on the account of the request on screen: the deposit on offer, else what arrived
+   *  that did not match, in any phase; the recovery guide names it after the request has ended
+   *  too. */
   const depositLanded = computed(() => {
-    const m = requests.foregroundRecord?.depositMismatch;
-    return m ? { amount: formatDirect(m.amount, m.asset), symbol: m.asset } : null;
+    const landed = foregroundOffer.value ?? requests.foregroundRecord?.depositMismatch;
+    return landed
+      ? { amount: formatDirect(landed.amount, landed.asset), symbol: landed.asset }
+      : null;
   });
 
   /** The sheet's figures for the mismatch on screen, or null when there is none. */
   const depositMismatch = computed<DepositMismatch | null>(() => {
-    const current = foregroundMismatch.value;
-    if (current === null || depositLanded.value === null) return null;
+    const current = foregroundOffer.value;
+    if (current?.mismatch === undefined || depositLanded.value === null) return null;
     const { record, key, mismatch } = current;
     const price = mismatchPrice.value?.key === key ? mismatchPrice.value : null;
     return {
@@ -2196,56 +2057,87 @@ export const useSessionStore = defineStore("session", () => {
   const MISMATCH_REPRICE_MS = 10_000;
 
   /**
-   * Prices the mismatch on screen and leaves the answer for the sheet. A read that fails is not
-   * an answer: nothing is stored, so the sheet keeps checking, and it is tried again while the
-   * same mismatch is on screen. Only the hosted app records a mismatch.
+   * Prices the deposit on offer and leaves the answer for its screen. A top-up that waits on the
+   * price keeps its own route. A read that fails is not an answer: nothing is stored, so the
+   * sheet keeps checking, and it is tried again while the same offer is on screen. Only the
+   * hosted app records a mismatch or a wait.
    */
-  async function priceMismatch(record: TopUpRecord, key: string): Promise<void> {
+  async function priceMismatch({ record, key, amount, mismatch }: DepositOffer): Promise<void> {
     try {
-      const route = await routeForMismatch(record);
+      const route =
+        mismatch === undefined ? conversionRouteOf(record) : await routeForMismatch(record);
       let value: DepositValue | null = null;
       if (route !== null) {
-        const [{ quoteDepositValue }, { connectChain, ASSET_HUB, PEOPLE }, funding] =
-          await Promise.all([
-            import("~~/lib/funding-fees"),
-            import("~~/lib/host-chain"),
-            import("@getsome/funding"),
-          ]);
-        value = await quoteDepositValue({
-          ahClient: await connectChain(ASSET_HUB),
-          peopleClient: await connectChain(PEOPLE),
-          underlyingAssetId: funding.PASEO_UNDERLYING_ASSET_ID,
-          peopleParaId: funding.PASEO_PEOPLE_PARA_ID,
-          probeAddress: record.deposit!.address,
-          route,
-          deposit: BigInt(record.depositMismatch!.amount),
-          slippagePct: funding.DIRECT_SLIPPAGE_PCT,
-        });
+        const [{ connectChain, ASSET_HUB, PEOPLE }, funding] = await Promise.all([
+          import("~~/lib/host-chain"),
+          import("@getsome/funding"),
+        ]);
+        try {
+          value = await funding.quoteDepositValue({
+            ahClient: await connectChain(ASSET_HUB),
+            peopleClient: await connectChain(PEOPLE),
+            underlyingAssetId: funding.PASEO_UNDERLYING_ASSET_ID,
+            peopleParaId: funding.PASEO_PEOPLE_PARA_ID,
+            probeAddress: record.deposit!.address,
+            route,
+            deposit: BigInt(amount),
+            slippagePct: funding.directSlippagePct(route),
+          });
+        } catch (e) {
+          // A deposit the pool cannot price is an answer, as one below its fees is.
+          if (!(e instanceof funding.DepositUnpricedError)) throw e;
+        }
       }
-      if (foregroundMismatch.value?.key === key) {
+      if (foregroundOffer.value?.key === key) {
         mismatchPrice.value = { key, at: Date.now(), route, value };
       }
     } catch (e) {
       devLog("coinage", "could not price the deposit that arrived; trying again", e, "warn");
       setTimeout(() => {
-        const current = foregroundMismatch.value;
-        if (current?.key === key && mismatchPrice.value?.key !== key) {
-          void priceMismatch(current.record, key);
-        }
+        const current = foregroundOffer.value;
+        if (current?.key === key && !priceIsFresh(key)) void priceMismatch(current);
       }, MISMATCH_REPRICE_MS);
     }
   }
 
   watch(
-    () => foregroundMismatch.value?.key ?? null,
+    () => foregroundOffer.value?.key ?? null,
     (key) => {
       mismatchError.value = null;
-      const current = foregroundMismatch.value;
+      const current = foregroundOffer.value;
       if (key === null || current === null || priceIsFresh(key)) return;
       mismatchPrice.value = null;
-      void priceMismatch(current.record, key);
+      void priceMismatch(current);
     },
     { immediate: true },
+  );
+
+  /** What the deposit of a top-up waiting on the price buys now, for the timeline's prompt; null
+   *  until it is priced, and when it cannot be converted. */
+  const heldDeposit = computed<HeldDeposit | null>(() => {
+    const current = foregroundOffer.value;
+    const price = mismatchPrice.value;
+    if (!current || current.mismatch || price?.key !== current.key || !price.value) return null;
+    const { amount, asset } = current;
+    return { amount: formatDirect(amount, asset), symbol: asset, buys: price.value.receive };
+  });
+
+  // The timeline says what the deposit buys now for as long as the wait lasts: its price is taken
+  // again once it has aged, and stays on screen until the new one arrives.
+  watch(
+    () => {
+      const current = foregroundOffer.value;
+      return (
+        current !== null &&
+        current.mismatch === undefined &&
+        mismatchPrice.value?.key === current.key &&
+        !priceIsFresh(current.key, requests.tick)
+      );
+    },
+    (aged) => {
+      const current = foregroundOffer.value;
+      if (aged && current !== null) void priceMismatch(current);
+    },
   );
 
   /** The hand-off the worker converts a continued deposit with: the request's own, with the new
@@ -2255,7 +2147,15 @@ export const useSessionStore = defineStore("session", () => {
     route: ConversionRoute,
     value: DepositValue,
   ): WorkerHandoffPayload {
-    const { external: _e, feeRate: _f, quotedDeposit: _q, tier: _t, ...rest } = handoff;
+    const {
+      external: _e,
+      feeRate: _f,
+      quotedDeposit: _q,
+      tier: _t,
+      keepAliveNative: _k,
+      askRoundingNative: _r,
+      ...rest
+    } = handoff;
     return {
       ...rest,
       settleAmount: value.receive.toString(),
@@ -2269,23 +2169,26 @@ export const useSessionStore = defineStore("session", () => {
   }
 
   /**
-   * Continues the request on screen with what arrived: the worker's job takes the new target and
-   * route, then the record does, and the deposit watch starts over in the token that arrived.
-   * The next reading covers the new ask, so the request moves on from there as any deposit does.
-   * A price that has aged is taken again first and shown, so the buyer continues on the figure
-   * they see. False, with the reason on `mismatchError` when there is one, when it did not go.
+   * Continues the request on screen with the deposit on offer: the worker's job takes the new
+   * target and route, then the record does. For a mismatch the deposit watch starts over in the
+   * token that arrived: the next reading covers the new ask, so the request moves on from there
+   * as any deposit does. A top-up that waits on the price is past its deposit, and the worker
+   * converts it on its next try. A price that has aged is taken again first and shown, so the
+   * buyer continues on the figure they see. False, with the reason on `mismatchError` when there
+   * is one, when it did not go.
    */
   async function acceptDepositMismatch(): Promise<boolean> {
-    const current = foregroundMismatch.value;
+    const current = foregroundOffer.value;
     if (current === null) return false;
     if (!priceIsFresh(current.key)) {
-      mismatchPrice.value = null;
-      void priceMismatch(current.record, current.key);
+      // The sheet says it is checking the rate; the timeline keeps its figure meanwhile.
+      if (current.mismatch !== undefined) mismatchPrice.value = null;
+      void priceMismatch(current);
       return false;
     }
     const price = mismatchPrice.value;
     if (!price?.value || !price.route) return false;
-    const { record, mismatch } = current;
+    const { record, asset, amount } = current;
     if (record.handoff === undefined) {
       mismatchError.value = "This top-up can't be changed from here.";
       return false;
@@ -2293,7 +2196,12 @@ export const useSessionStore = defineStore("session", () => {
     acceptingMismatch.value = true;
     mismatchError.value = null;
     try {
-      const next = continuedHandoff(record.handoff, price.route, price.value);
+      const continued = continuedHandoff(record.handoff, price.route, price.value);
+      // A job whose window ended while it waited on the price is re-armed on the hand-off's.
+      const next =
+        current.mismatch === undefined
+          ? withFreshDepositWindow(continued, record.route, Date.now())
+          : continued;
       // The worker's refusal comes back as a thrown error.
       const { getStorageWorkerManager } = await import("~~/lib/worker-rpc");
       await getStorageWorkerManager().call("amendFunding", {
@@ -2307,18 +2215,14 @@ export const useSessionStore = defineStore("session", () => {
         event: "deposit-accepted",
         terms: {
           amountHuman,
-          asset: mismatch.asset,
-          deposit: {
-            amount: mismatch.amount,
-            formatted: formatDirect(mismatch.amount, mismatch.asset),
-            assetSymbol: mismatch.asset,
-          },
+          asset,
+          deposit: { amount, formatted: formatDirect(amount, asset), assetSymbol: asset },
           conversion: price.route,
           handoff: next,
         },
       });
       setAmount(amountHuman);
-      requests.restartDepositWatch();
+      if (current.mismatch !== undefined) requests.restartDepositWatch();
       return true;
     } catch (e) {
       devLog("coinage", "could not continue with the deposit that arrived", e, "warn");
@@ -2326,6 +2230,32 @@ export const useSessionStore = defineStore("session", () => {
       return false;
     } finally {
       acceptingMismatch.value = false;
+    }
+  }
+
+  /** The worker is being asked to let the deposit go. */
+  const stoppingPriceWait = ref(false);
+
+  /**
+   * Stops the wait on the price of the request on screen, before the buyer takes the deposit back
+   * with the key: the worker's answer reaches the record, and a job that stopped pauses the
+   * top-up. False when the deposit is not the buyer's to move: the worker is converting it, and
+   * the record moves on by itself, or the worker could not be asked, with the reason on
+   * `mismatchError`.
+   */
+  async function stopPriceWait(): Promise<boolean> {
+    const record = requests.foregroundRecord;
+    if (record === null || acceptingMismatch.value || stoppingPriceWait.value) return false;
+    stoppingPriceWait.value = true;
+    mismatchError.value = null;
+    try {
+      return await requests.stopJob(record.ref);
+    } catch (e) {
+      devLog("coinage", "could not stop the wait on the price", e, "warn");
+      mismatchError.value = "Couldn't pause this top-up. Try again in a moment.";
+      return false;
+    } finally {
+      stoppingPriceWait.value = false;
     }
   }
 
@@ -2662,7 +2592,6 @@ export const useSessionStore = defineStore("session", () => {
     meldResumeWidgetUrl,
     meldPayUrlPending,
     meldPayUrl,
-    sourcePrice,
     loading,
     resuming,
     faucetState,
@@ -2672,9 +2601,6 @@ export const useSessionStore = defineStore("session", () => {
     cancelNotice,
     mock,
     live,
-    refundAddress,
-    revealRefundKey,
-    recoverRefundKeyFor,
     // derived helpers
     isFaucetConfigured,
     // actions
@@ -2695,9 +2621,12 @@ export const useSessionStore = defineStore("session", () => {
     simulateDeposit,
     depositMismatch,
     depositLanded,
+    heldDeposit,
     acceptingMismatch,
     mismatchError,
     acceptDepositMismatch,
+    stoppingPriceWait,
+    stopPriceWait,
     revealDepositSecret,
     simulateMeldPayment,
     pollMeldStatus,

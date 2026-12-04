@@ -1,15 +1,16 @@
 // The top-up transition table through the reducer: one `it` per transition of the design's table.
 
 import { describe, expect, it } from "vitest";
-import type { ChainflipProgressFacts, PaymentState, SwapStatusResult } from "@getsome/core";
-import { chainflipObserved } from "../app/funding/requests/facts";
+import type { PaymentState, SwapStatusResult } from "@getsome/core";
 import { migrateRecord } from "../app/funding/requests/migrate";
 import {
+  buyerPaid,
   DEPOSIT_EXPIRED_REASON,
+  depositGone,
   FUNDING_HELD_REASON,
+  FUNDING_PAUSED_REASON,
   paymentWatchUntil,
   PROVISIONAL_REVERT_MS,
-  type ChainflipFacts,
   type DepositSeenVia,
   type Observation,
   type RequestRecord,
@@ -17,6 +18,7 @@ import {
   type WorkerJobView,
 } from "../app/funding/requests/model";
 import { reduce } from "../app/funding/requests/reducer";
+import { DIRECT_RESEND_AFTER_MS, directDepositDropped } from "../app/funding/requests/views";
 import { polkadotMilestones } from "../app/funding/timeline/polkadot";
 import type { ActiveFlowRecord } from "../app/stores/session";
 import { requestRefOf, type RequestRef } from "../app/utils/request-index";
@@ -42,12 +44,6 @@ const DECLINED = "Your bank declined the payment. Check your card details or try
 const declined: SwapStatusResult = {
   status: "failed",
   depositFailure: { reason: { code: "declined", message: DECLINED }, kind: "deposit-rejected" },
-};
-const RETURNED = "The deposit didn't go through. It is being returned to your recovery address.";
-/** A Chainflip refund as `recordFailureReason` reports it through the provider path. */
-const returned: SwapStatusResult = {
-  status: "failed",
-  depositFailure: { reason: { message: RETURNED }, kind: "refunded" },
 };
 
 /** A fixture as the reducer first sees it: migrated at the fixture instant. */
@@ -315,26 +311,6 @@ describe("request reducer: top-up transitions", () => {
     expect(railOnly.failure).toBeUndefined();
     expect(railOnly.failureReason).toBeUndefined();
     expect(railOnly.rail.stage).toBe("failed");
-
-    // A refund-like failure marks the record refunded, as core's own failure does. The record's
-    // rail keeps its own provider.
-    const refunded = reduce(awaiting(), {
-      source: "provider",
-      at: at(1),
-      provider: "chainflip",
-      result: returned,
-    });
-    expect(refunded.status).toEqual({ kind: "failed", at: at(1), recoverable: false });
-    expect(refunded.refunded).toBe(true);
-    expect(refunded.failure).toEqual({
-      kind: "refunded",
-      step: "deposit",
-      message: RETURNED,
-      recoverable: false,
-      refunded: true,
-    });
-    expect(refunded.failureReason).toBe(RETURNED);
-    expect(refunded.rail.provider).toBe("manual");
   });
 
   it("provider received then failed → failed non-recoverable; after a worker sighting the failure is rail only", () => {
@@ -563,6 +539,17 @@ describe("request reducer: top-up transitions", () => {
     expect(retried.failureReason).toBeUndefined();
   });
 
+  it("counts the user's retries", () => {
+    const held = (time: number) =>
+      worker(time, job({ phase: "failed", failure: "held", fundsSeenAt: at(1), lastTickAt: time }));
+    const retry = (time: number): Observation => ({ source: "user", at: time, event: "retry" });
+    const failed = reduce(converting(), held(at(5)));
+    expect(failed.retries).toBeUndefined();
+    const once = reduce(failed, retry(at(6)));
+    expect(once.retries).toBe(1);
+    expect(reduce(reduce(once, held(at(7))), retry(at(8))).retries).toBe(2);
+  });
+
   it("worker expired at rank 1 → ignored", () => {
     const seen = reduce(awaiting(), chain(at(1), FUNDS, "finalized"));
     expect(seen.status.kind).toBe("deposit-seen");
@@ -578,6 +565,59 @@ describe("request reducer: top-up transitions", () => {
       phase: "failed",
       failure: "expired",
     });
+  });
+
+  it.each(["expired", "cancelled"])(
+    "worker %s on a wait on the price → failed(recoverable) in the app's words, a direct deposit only",
+    (failure) => {
+      const stopped = worker(
+        at(3),
+        job({
+          phase: "failed",
+          failure,
+          lastError: "cancelled by the surface",
+          priceWaitSince: at(2),
+          lastTickAt: at(3),
+        }),
+      );
+      const paused = reduce(reduce(awaiting(), chain(at(1), FUNDS, "finalized")), stopped);
+      expect(paused.status).toEqual({ kind: "failed", at: at(3), recoverable: true });
+      expect(paused.failure).toEqual({
+        kind: "mint",
+        step: "swap",
+        message: FUNDING_PAUSED_REASON,
+        recoverable: true,
+      });
+      expect(paused.failureReason).toBe(FUNDING_PAUSED_REASON);
+
+      const retried = reduce(paused, { source: "user", at: at(4), event: "retry" });
+      expect(retried.status).toEqual({ kind: "converting", at: at(4), step: "swap" });
+
+      const paid = reduce(card(), chain(at(1), FUNDS, "finalized"));
+      const ignored = reduce(paid, stopped);
+      expect(ignored.status).toEqual(paid.status);
+      expect(ignored.failure).toBeUndefined();
+    },
+  );
+
+  it("deposit taken back → expired, a failed conversion only; the job's old sighting does not undo it", () => {
+    const takenBack: Observation = { source: "user", at: at(4), event: "deposit-taken-back" };
+    const held = job({ phase: "failed", failure: "held", fundsSeenAt: at(1), lastTickAt: at(3) });
+    const ended = reduce(reduce(converting(), worker(at(3), held)), takenBack);
+    expect(ended.status).toEqual({ kind: "expired", at: at(4) });
+    expect(ended.failureReason).toBe(DEPOSIT_EXPIRED_REASON);
+    expect(reduce(ended, worker(at(5), held)).status).toEqual(ended.status);
+
+    // A deposit the job sees after that is money again.
+    const seenAgain = job({ phase: "swap", fundsSeenAt: at(6), lastTickAt: at(7) });
+    expect(reduce(ended, worker(at(7), seenAgain)).status.kind).toBe("converting");
+
+    const live = converting();
+    expect(reduce(live, takenBack)).toBe(live);
+    const unclaimed = job({ phase: "failed", failure: "claim", done: true, fundsSeenAt: at(1) });
+    const atTheClaim = reduce(live, worker(at(3), unclaimed));
+    expect(atTheClaim.failure?.step).toBe("mint");
+    expect(reduce(atTheClaim, takenBack)).toBe(atTheClaim);
   });
 
   it("worker claim failure → failed(recoverable) at the mint step; user retry → claiming", () => {
@@ -758,6 +798,10 @@ describe("request reducer: top-up transitions", () => {
     const retried = reduce(failed, { source: "user", at: at(9), event: "retry" });
     expect(retried.status).toEqual({ kind: "claiming", at: at(9) });
     expect(retried.creditedAt).toBeUndefined();
+    expect(failed.claimAmount).toBe(CLAIM.amount);
+    expect(retried.claimAmount).toBeUndefined();
+    // The failed job's claim says nothing of the attempt the retry starts.
+    expect(reduce(retried, worker(at(10), failedJob("claim"))).claimAmount).toBeUndefined();
 
     // A failed job's last host word never stamps a record.
     const registered = reduce(
@@ -765,6 +809,41 @@ describe("request reducer: top-up transitions", () => {
       worker(at(3), claimingJob(at(3), { ...CLAIM, phase: "claiming", at: at(3) })),
     );
     expect(reduce(registered, worker(at(8), failedJob("claim"))).creditedAt).toBeUndefined();
+  });
+
+  it("keeps what the claim in flight is registered for, and a later attempt's amount replaces it", () => {
+    const steps: [string, NonNullable<WorkerJobView["claim"]>, string | undefined][] = [
+      ["sizing", { phase: "sizing", credited: "0", at: 0 }, undefined],
+      ["registering", { ...CLAIM, phase: "registering", at: at(3) }, "25250000"],
+      ["claiming", { ...CLAIM, phase: "claiming", at: at(3) }, "25250000"],
+      ["next attempt, sizing", { phase: "sizing", credited: "10000000", at: 0 }, "25250000"],
+      [
+        "next attempt, registering",
+        { phase: "registering", amount: "15250000", credited: "10000000", at: at(3) },
+        "15250000",
+      ],
+    ];
+    let record = converting();
+    steps.forEach(([name, claim, registered], index) => {
+      record = reduce(record, worker(at(3 + index), claimingJob(at(3 + index), claim)));
+      expect(record.claimAmount, name).toBe(registered);
+      expect(record.claimed, name).toBeUndefined();
+    });
+
+    const claimed = reduce(
+      record,
+      worker(
+        at(9),
+        claimingJob(at(9), {
+          phase: "claimed",
+          amount: "25250000",
+          credited: "25250000",
+          at: at(9),
+        }),
+      ),
+    );
+    expect(claimed.claimed).toBe("25250000");
+    expect(claimed.claimAmount).toBe("15250000");
   });
 
   it("unchanged observation returns the same object reference", () => {
@@ -791,25 +870,18 @@ describe("request reducer: top-up transitions", () => {
 
 describe("request reducer: top-up timeline facts", () => {
   type Swap = Extract<PaymentState, { phase: "swapping" }>["swap"];
-  const chainflipRecord = () => migrated(awaitingDepositCryptoRecord, requestRefOf("btc", 3));
-  const deposit = { address: "bc1q", amount: 1n, formatted: "1", assetSymbol: "BTC", expiresAt: 0 };
-  const swapping = (
-    time: number,
-    swap: Swap,
-    progress?: ChainflipProgressFacts,
-    egressScheduledAt?: number,
-  ): Observation => ({
+  const deposit = {
+    address: "5Burner",
+    amount: 1n,
+    formatted: "1",
+    assetSymbol: "DOT",
+    expiresAt: 0,
+  };
+  /** Core's view of the rail, as a session reports it before any provider poll has. */
+  const swapping = (time: number, swap: Swap): Observation => ({
     source: "core",
     at: time,
-    state: {
-      phase: "swapping",
-      sourceId: "btc",
-      quote: null,
-      deposit,
-      swap,
-      progress,
-      egressScheduledAt,
-    },
+    state: { phase: "swapping", sourceId: "dot-assethub", quote: null, deposit, swap },
   });
   const topUp = (record: RequestRecord): TopUpRecord => {
     if (record.kind !== "top-up") throw new Error("not a top-up");
@@ -833,7 +905,7 @@ describe("request reducer: top-up timeline facts", () => {
 
   it("stamps each provider status at its first read; a later read never moves a stamp", () => {
     const statuses: Swap[] = ["receiving", "swapping", "swapping", "sending", "sent", "complete"];
-    const chainflip = statuses.map((status, i) => swapping(at(i + 1), status));
+    const core = statuses.map((status, i) => swapping(at(i + 1), status));
     const meldStatuses: Swap[] = ["waiting", "receiving", "sending", "receiving", "sending"];
     // The second `receiving` is Meld's ERROR after SETTLING.
     const meldReads = meldStatuses.map((status, i) => ({
@@ -842,8 +914,8 @@ describe("request reducer: top-up timeline facts", () => {
     }));
     const cases: [RequestRecord, Observation[], TopUpRecord["observedAt"]][] = [
       [
-        chainflipRecord(),
-        chainflip,
+        awaiting(),
+        core,
         { receiving: at(1), swapping: at(2), sending: at(4), sent: at(5), complete: at(6) },
       ],
       [
@@ -857,80 +929,22 @@ describe("request reducer: top-up timeline facts", () => {
     }
   });
 
-  it("keeps Chainflip's progress facts, and no later read moves one back", () => {
-    const first = {
-      depositConfirmations: 1,
-      requiredConfirmations: 3,
-      estimatedDurationsSeconds: { deposit: 600, swap: 12, egress: 30 },
-    };
-    const second = { depositConfirmations: 2, boostedAt: 5 };
-    const swap = {
-      chunks: { executed: 1, remaining: 3 },
-      swapScheduledAt: 7,
-      estimatedDurationsSeconds: { swap: 15 },
-      lastStatechainUpdateAt: 10,
-    };
-    // Fewer confirmations and chunks, an earlier schedule and clock and a second boost move
-    // nothing back.
-    const stale = {
-      depositConfirmations: 1,
-      boostedAt: 6,
-      swapScheduledAt: 6,
-      chunks: { executed: 0, remaining: 4 },
-      swapRescheduledAt: 8,
-      lastStatechainUpdateAt: 9,
-    };
-    const factsAndClock = (record: TopUpRecord) => ({
-      ...record.chainflip,
-      ...record.witnesses.chainflip,
-    });
-    replay(chainflipRecord(), factsAndClock, [
-      [swapping(at(1), "receiving", first), { ...first, confirmationsAt: at(1) }],
-      [swapping(at(2), "receiving", second), { ...second, confirmationsAt: at(2) }],
-      [
-        swapping(at(3), "swapping", swap),
-        {
-          ...swap,
-          chunksAt: at(3),
-          estimatedDurationsSeconds: { deposit: 600, swap: 15, egress: 30 },
-        },
-      ],
-      [swapping(at(4), "swapping", stale), { swapRescheduledAt: 8 }],
-      [swapping(at(5), "sending", undefined, 9), { egressScheduledAt: 9 }],
-    ]);
-  });
-
-  it("returns the record a repeated Chainflip read leaves as it was; the clock is a witness", () => {
-    const progress = (clock: number): ChainflipProgressFacts => ({
-      depositConfirmations: 1,
-      chunks: { executed: 1, remaining: 3 },
-      estimatedDurationsSeconds: { swap: 12 },
-      lastStatechainUpdateAt: clock,
-    });
-    const first = chainflipObserved(topUp(chainflipRecord()), { progress: progress(10) }, at(1));
-    expect(chainflipObserved(first, { progress: progress(10) }, at(2))).toBe(first);
-
-    const ticked = chainflipObserved(first, { progress: progress(11) }, at(3));
-    expect(ticked.chainflip).toBe(first.chainflip);
-    expect(ticked.witnesses.chainflip).toEqual({ lastStatechainUpdateAt: 11 });
-  });
-
-  it("keeps Chainflip's code for a rejected deposit on the failure", () => {
+  it("keeps the rail's code for a rejected deposit on the failure", () => {
     const failure = {
       kind: "deposit-rejected",
       step: "deposit",
-      message: "below minimum",
+      message: "declined",
       recoverable: false,
-      code: "BelowMinimumDeposit",
+      code: "declined",
     } as const;
-    const state: PaymentState = { phase: "failed", sourceId: "btc", failure };
-    const record = reduce(chainflipRecord(), { source: "core", at: at(1), state });
-    expect(topUp(record).failure?.code).toBe("BelowMinimumDeposit");
+    const state: PaymentState = { phase: "failed", sourceId: "dot-assethub", failure };
+    const record = reduce(awaiting(), { source: "core", at: at(1), state });
+    expect(topUp(record).failure?.code).toBe("declined");
   });
 
   it.each([
     ["Meld", card, meld(at(1), { status: "receiving" }), "rail"],
-    ["Chainflip", chainflipRecord, swapping(at(1), "receiving"), "core"],
+    ["core", awaiting, swapping(at(1), "receiving"), "core"],
   ] satisfies [string, () => RequestRecord, Observation, DepositSeenVia][])(
     "stamps the app's burner reads after %s saw the deposit; only a final one reaches Received",
     (_, start, providerSaw, via) => {
@@ -992,7 +1006,8 @@ describe("request reducer: top-up timeline facts", () => {
         }),
         { depositInBlock: blocks(10, 8, 10, 13), converted },
       ],
-      // Lower finalized and best blocks and a later conversion move nothing back.
+      // Lower finalized and best blocks move nothing back. A conversion sent again after a fork
+      // replaces the first.
       [
         read(at(4), {
           ...claim(at(4), "detecting"),
@@ -1000,6 +1015,7 @@ describe("request reducer: top-up timeline facts", () => {
           conversion: { preparedAt: at(2), converted: { ...converted, txHash: "0xbb" } },
         }),
         {
+          converted: { ...converted, txHash: "0xbb" },
           claimRegisteredAt: at(4),
           observedAt: { "on-burner": at(1), "cash-on-people": at(4) },
         },
@@ -1010,5 +1026,366 @@ describe("request reducer: top-up timeline facts", () => {
       ],
       [worker(at(6), null), {}],
     ]);
+  });
+});
+
+describe("request reducer: a deposit a fork took", () => {
+  const SEEN_IN_BLOCK = { block: 105, finalizedAtSeen: 100, finalized: 100, best: 105 };
+  /** The worker took the deposit at +1, followed it into block 105 and converts it. */
+  const taken = () =>
+    reduce(
+      awaiting(),
+      worker(
+        at(2),
+        job({ phase: "swap", fundsSeenAt: at(1), lastTickAt: at(2), depositSeen: SEEN_IN_BLOCK }),
+      ),
+    );
+  /** The worker's word at `time` that the deposit it took left the best chain at `leftAt`. */
+  const left = (time: number, leftAt: number, overrides: Partial<WorkerJobView> = {}) =>
+    worker(time, job({ depositLeftAt: leftAt, lastTickAt: time, ...overrides }));
+
+  it("goes back to awaiting the deposit, its sightings dropped, when the worker says it left the best chain", () => {
+    const sighted = reduce(taken(), chain(at(2), FUNDS, "best", 105));
+    expect(sighted.status.kind).toBe("converting");
+    expect(sighted.observedAt?.["on-burner"]).toBeDefined();
+    expect(sighted.depositInBlock).toBeDefined();
+
+    const record = reduce(sighted, left(at(3), at(3)));
+    expect(record.status).toEqual({ kind: "awaiting-deposit" });
+    expect(record.observedAt?.["on-burner"]).toBeUndefined();
+    expect(record.depositInBlock).toBeUndefined();
+    expect(polkadotMilestones(record as TopUpRecord).received).toBeUndefined();
+    expect(record.witnesses.worker).toMatchObject({ fundsSeenAt: null, depositLeftAt: at(3) });
+
+    // Back in a best block: the worker takes it again.
+    const back = reduce(record, workerSwap(at(4)));
+    expect(back.status).toMatchObject({ kind: "converting", step: "swap" });
+    expect(back.witnesses.worker).not.toHaveProperty("depositLeftAt");
+  });
+
+  it("keeps a deposit the app read final on the account: no fork takes it", () => {
+    const final = reduce(taken(), chain(at(2), FUNDS, "finalized", 105));
+    const record = reduce(final, left(at(3), at(3)));
+    expect(record.status.kind).toBe("converting");
+    expect(record.observedAt?.["final-on-burner"]).toBe(at(2));
+  });
+
+  it("ends a lost deposit even when the provider counts it paid, and opens it again when the deposit lands", () => {
+    const paid = card();
+    expect(paid.status.kind).toBe("awaiting-deposit");
+    const lost = reduce(
+      reduce(paid, left(at(3), at(3))),
+      left(at(4), at(3), { phase: "failed", failure: "deposit-lost" }),
+    );
+    expect(lost.status).toEqual({ kind: "failed", at: at(4), recoverable: false });
+    expect(lost.failure).toMatchObject({ kind: "deposit-lost", step: "deposit" });
+
+    // It lands late: seen on the account, and a worker still reporting the loss does not end it
+    // again before the re-sent hand-off re-arms it.
+    const landed = reduce(lost, chain(at(5), FUNDS, "best"));
+    expect(landed.status.kind).toBe("deposit-seen");
+    expect(landed.failure).toBeUndefined();
+    const stale = reduce(landed, left(at(6), at(3), { phase: "failed", failure: "deposit-lost" }));
+    expect(stale.status.kind).toBe("deposit-seen");
+  });
+
+  it("lets no provider word bring back a deposit that left or was lost: only the account shows it back", () => {
+    const paid = reduce(card(), meld(at(1), { status: "receiving" }));
+    const gone = reduce(reduce(paid, workerSwap(at(1))), left(at(3), at(3)));
+    expect(gone.status).toEqual({ kind: "awaiting-deposit" });
+    expect(reduce(gone, meld(at(4), { status: "receiving" })).status.kind).toBe("awaiting-deposit");
+
+    const lost = reduce(gone, left(at(5), at(3), { phase: "failed", failure: "deposit-lost" }));
+    expect(reduce(lost, meld(at(6), { status: "receiving" })).status.kind).toBe("failed");
+    // Nor once the worker's job is gone from its storage.
+    const unknown = reduce(lost, worker(at(6), null));
+    expect(reduce(unknown, meld(at(7), { status: "receiving" })).status.kind).toBe("failed");
+  });
+
+  describe("a sighting of the deposit back on the account", () => {
+    /** The deposit left at +3; the app then saw it on the account at +4. */
+    const sightedAfterLeaving = () =>
+      reduce(reduce(taken(), left(at(3), at(3))), chain(at(4), FUNDS, "best"));
+
+    it("stands until the worker reads the account again", () => {
+      const sighted = sightedAfterLeaving();
+      expect(sighted.status.kind).toBe("deposit-seen");
+      // The worker's last read was before the sighting: nothing new.
+      expect(reduce(sighted, left(at(4), at(3), { emptyReadAt: at(3) })).status.kind).toBe(
+        "deposit-seen",
+      );
+    });
+
+    it("goes when the worker read the account empty after it: a second fork took it too", () => {
+      const back = reduce(sightedAfterLeaving(), left(at(5), at(3), { emptyReadAt: at(5) }));
+      expect(back.status).toEqual({ kind: "awaiting-deposit" });
+      expect(back.observedAt?.["on-burner"]).toBeUndefined();
+    });
+
+    it("stands when the app read the deposit again after the worker's empty read, though it first saw it before", () => {
+      // Seen at +4, dropped again at +4.5, back in a later block at +6; the worker read the
+      // account empty at +5.
+      const dropped = reduce(sightedAfterLeaving(), chain(at(4.5), "0", "best"));
+      const again = reduce(dropped, chain(at(6), FUNDS, "best"));
+      expect(again.observedAt?.["on-burner"]).toBe(at(4));
+      const kept = reduce(again, left(at(6.5), at(3), { emptyReadAt: at(5) }));
+      expect(kept.status.kind).toBe("deposit-seen");
+    });
+
+    it("goes when the app's own latest read found the account empty too, however recent", () => {
+      const dropped = reduce(sightedAfterLeaving(), chain(at(5.5), "0", "best"));
+      const gone = reduce(dropped, left(at(6), at(3), { emptyReadAt: at(5) }));
+      expect(gone.status).toEqual({ kind: "awaiting-deposit" });
+    });
+
+    it("goes when the worker gave the deposit up as lost after it, and the request ends", () => {
+      const lost = left(at(5) + DAY, at(3), {
+        phase: "failed",
+        failure: "deposit-lost",
+        emptyReadAt: at(5) + DAY,
+        lastError: "the deposit left the best chain and did not come back",
+      });
+      expect(reduce(sightedAfterLeaving(), lost).status.kind).toBe("expired");
+    });
+  });
+
+  describe("a sighting the worker never counted", () => {
+    /** A direct deposit of FUNDS the app saw on the account at +1, before the worker read it. */
+    const spotted = () => {
+      const deposit = { address: "5Burner", amount: FUNDS, formatted: "25", assetSymbol: "DOT" };
+      const direct = { ...awaiting(), deposit: { ...deposit, expiresAt: 0 } } as TopUpRecord;
+      return reduce(direct, chain(at(1), FUNDS, "best"));
+    };
+    /** The worker's job read at `time`, its latest tick having read the account empty at `readAt`. */
+    const readEmpty = (time: number, readAt: number, overrides: Partial<WorkerJobView> = {}) =>
+      worker(time, job({ emptyReadAt: readAt, lastTickAt: readAt, ...overrides }));
+    const dropped = () => reduce(spotted(), readEmpty(at(2.5), at(2.2))) as TopUpRecord;
+
+    it("goes back to waiting, as a deposit that left, when the worker read the account empty a minute after it", () => {
+      expect(spotted().status).toMatchObject({ kind: "deposit-seen", via: "chain" });
+      const record = dropped();
+      expect(record.status).toEqual({ kind: "awaiting-deposit" });
+      expect(record.observedAt?.["on-burner"]).toBeUndefined();
+      expect(record.depositDroppedAt).toBe(at(1));
+      expect(depositGone(record)).toBe(true);
+    });
+
+    it("stands while the worker's empty read is within a minute of it: the worker's view may lag the app's", () => {
+      expect(reduce(spotted(), readEmpty(at(2), at(1.5))).status.kind).toBe("deposit-seen");
+    });
+
+    it("stands when the worker's latest read found money there again, short of what it converts at", () => {
+      const short = readEmpty(at(2.5), at(2.2), { heldReadAt: at(2.4), lastTickAt: at(2.4) });
+      expect(reduce(spotted(), short).status.kind).toBe("deposit-seen");
+    });
+
+    it("keeps the block the worker first read money in away while taken back", () => {
+      const first = reduce(spotted(), readEmpty(at(2.5), at(2.2), { depositSeen: SEEN_IN_BLOCK }));
+      expect(first.status).toEqual({ kind: "awaiting-deposit" });
+      const again = readEmpty(at(3), at(3), { depositSeen: { ...SEEN_IN_BLOCK, best: 107 } });
+      const second = reduce(first, again) as TopUpRecord;
+      expect(second.depositInBlock).toBeUndefined();
+      // Read on the account again, the record follows the worker's block once more.
+      const back = reduce(second, chain(at(4), FUNDS, "best"));
+      const followed = readEmpty(at(4.5), at(3), {
+        heldReadAt: at(4.5),
+        lastTickAt: at(4.5),
+        depositSeen: SEEN_IN_BLOCK,
+      });
+      expect(reduce(back, followed).depositInBlock).toBeDefined();
+    });
+
+    it("stands on an empty read from before it, though the app's own read found the account empty since", () => {
+      const vanished = reduce(spotted(), chain(at(1.2), "0", "best"));
+      const before = readEmpty(at(1.5), at(0.5), { lastTickAt: at(0.5) });
+      expect(reduce(vanished, before).status.kind).toBe("deposit-seen");
+      expect(reduce(vanished, readEmpty(at(2.5), at(2.2))).status.kind).toBe("awaiting-deposit");
+    });
+
+    it("leaves a provider's word alone: the money may still be on its way to the account", () => {
+      const paid = reduce(card(), meld(at(1), { status: "receiving" }));
+      expect(paid.status).toMatchObject({ kind: "deposit-seen", via: "rail" });
+      expect(reduce(paid, readEmpty(at(5), at(4.5))).status.kind).toBe("deposit-seen");
+    });
+
+    it("leaves alone a deposit the worker counted, which its conversion emptied", () => {
+      const swapped = reduce(spotted(), chain(at(1.5), "0", "best"));
+      const record = reduce(
+        swapped,
+        readEmpty(at(3), at(2.5), { phase: "swap", fundsSeenAt: at(1.1) }),
+      );
+      expect(record.status).toMatchObject({ kind: "converting", step: "swap" });
+      expect(record.observedAt?.["on-burner"]).toBe(at(1));
+      expect(record).not.toHaveProperty("depositDroppedAt");
+    });
+
+    it("is back once money is read on the account again, a short amount as a mismatch", () => {
+      const back = reduce(dropped(), chain(at(3), FUNDS, "best"));
+      expect(back.status.kind).toBe("deposit-seen");
+      expect(back).not.toHaveProperty("depositDroppedAt");
+      const short = reduce(dropped(), chain(at(3), "1", "best")) as TopUpRecord;
+      expect(short.status.kind).toBe("awaiting-deposit");
+      expect(short.depositMismatch).toMatchObject({ kind: "short", amount: "1" });
+      expect(short).not.toHaveProperty("depositDroppedAt");
+    });
+
+    it("is back once the worker's latest read found money there, of any amount, with the app not reading", () => {
+      const held = readEmpty(at(5), at(2.2), { heldReadAt: at(4.8), lastTickAt: at(4.8) });
+      const record = reduce(dropped(), held) as TopUpRecord;
+      expect(record.status).toEqual({ kind: "awaiting-deposit" });
+      expect(record).not.toHaveProperty("depositDroppedAt");
+      expect(depositGone(record)).toBe(false);
+      expect(directDepositDropped(record, at(1) + DIRECT_RESEND_AFTER_MS)).toBe(false);
+    });
+
+    it("is back once the worker counts the deposit", () => {
+      expect(dropped().depositDroppedAt).toBe(at(1));
+      const counted = reduce(dropped(), workerSwap(at(3)));
+      expect(counted.status).toMatchObject({ kind: "converting", step: "swap" });
+      expect(counted).not.toHaveProperty("depositDroppedAt");
+    });
+
+    it("asks for a direct transfer again ten minutes after the sighting", () => {
+      expect(directDepositDropped(dropped(), at(1) + DIRECT_RESEND_AFTER_MS - 1)).toBe(false);
+      expect(directDepositDropped(dropped(), at(1) + DIRECT_RESEND_AFTER_MS)).toBe(true);
+    });
+
+    it("ends a paid request as lost when the worker's window closes on a deposit it took back", () => {
+      expect(buyerPaid(card() as TopUpRecord)).toBe(true);
+      const sighted = reduce(card(), chain(at(1), FUNDS, "best"));
+      expect(sighted.status).toMatchObject({ kind: "deposit-seen", via: "chain" });
+      const gone = reduce(sighted, readEmpty(at(2.5), at(2.2)));
+      expect(gone.status).toEqual({ kind: "awaiting-deposit" });
+      const window = readEmpty(at(2) + DAY, at(2) + DAY, {
+        phase: "failed",
+        failure: "expired",
+        lastError: "no deposit arrived within the deposit window",
+      });
+      const ended = reduce(gone, window);
+      expect(ended.status).toEqual({ kind: "failed", at: at(2) + DAY, recoverable: false });
+      expect(ended.failure).toMatchObject({
+        kind: "deposit-lost",
+        step: "deposit",
+        message: "the deposit did not come back",
+      });
+      // A paid request whose deposit never showed still waits on the provider, as before.
+      const unread = worker(at(2) + DAY, job({ phase: "failed", failure: "expired" }));
+      expect(reduce(card(), unread).status.kind).toBe("awaiting-deposit");
+    });
+
+    it("is not expired by the clock but by the worker's deposit window, or by the clock once the worker's job is gone", () => {
+      const deadline = awaitingDepositCryptoRecord.depositExpiresAt!;
+      expect(reduce(dropped(), clock(deadline + 1)).status.kind).toBe("awaiting-deposit");
+      const window = readEmpty(deadline + 2, deadline + 1, { phase: "failed", failure: "expired" });
+      expect(reduce(dropped(), window).status).toEqual({ kind: "expired", at: deadline + 2 });
+      // With the worker's job gone, the clock is all that ends it.
+      const unknown = reduce(dropped(), worker(at(3), null));
+      expect(reduce(unknown, clock(deadline + 1)).status.kind).toBe("expired");
+    });
+  });
+
+  it("goes back from the claim when the deposit left before the worker held a claim, and expires a direct one that never comes back", () => {
+    const arrived = reduce(
+      taken(),
+      worker(at(4), job({ phase: "done", done: true, fundsSeenAt: at(1), lastTickAt: at(4) })),
+    );
+    expect(arrived.status.kind).toBe("claiming");
+
+    const gone = reduce(arrived, left(at(5), at(5)));
+    expect(gone.status).toEqual({ kind: "awaiting-deposit" });
+    // Nothing sends the buyer's own transfer again: the request that asked for a new one expires.
+    const lost = reduce(gone, left(at(6), at(5), { phase: "failed", failure: "deposit-lost" }));
+    expect(lost.status).toEqual({ kind: "expired", at: at(6) });
+  });
+
+  it("does not expire a request whose deposit left while the worker waits for it to come back", () => {
+    const deadline = awaitingDepositCryptoRecord.depositExpiresAt!;
+    const gone = reduce(reduce(taken(), left(at(3), at(3))), clock(deadline + 1));
+    expect(gone.status).toEqual({ kind: "awaiting-deposit" });
+    // Nor does core's own window on a reopen, which knows nothing of the fork.
+    const stale: Observation = {
+      source: "core",
+      at: deadline + 2,
+      state: {
+        phase: "failed",
+        sourceId: "dot-assethub",
+        failure: { kind: "stale", message: "stale", recoverable: false },
+      } as PaymentState,
+    };
+    const reopened = reduce(gone, stale);
+    expect(reopened.status).toEqual({ kind: "awaiting-deposit" });
+    expect(reopened.failure).toBeUndefined();
+  });
+
+  it("takes Converted and the arrival back when the worker sends the conversion again in one tick", () => {
+    const first = { txHash: "0xabc", block: 106, at: at(3), workedMs: 60_000 };
+    const done = reduce(
+      taken(),
+      worker(
+        at(4),
+        job({
+          phase: "done",
+          done: true,
+          fundsSeenAt: at(1),
+          lastTickAt: at(4),
+          conversion: { preparedAt: at(2), converted: first },
+        }),
+      ),
+    );
+    expect(done.observedAt?.["cash-on-people"]).toBe(at(4));
+
+    const again = { txHash: "0xdef", block: 108, at: at(5), workedMs: 120_000 };
+    const resent = reduce(
+      done,
+      worker(
+        at(5),
+        job({
+          phase: "await-arrival",
+          fundsSeenAt: at(1),
+          lastTickAt: at(5),
+          conversion: { preparedAt: at(2), converted: again },
+        }),
+      ),
+    );
+    expect(resent.converted).toEqual(again);
+    expect(resent.observedAt?.["cash-on-people"]).toBeUndefined();
+    expect(resent.status.kind).toBe("claiming");
+  });
+
+  it("takes Converted and the arrival back when the worker takes the conversion back, and keeps the claim's status", () => {
+    const converted = { txHash: "0xabc", block: 106, at: at(3), workedMs: 60_000 };
+    const done = reduce(
+      taken(),
+      worker(
+        at(4),
+        job({
+          phase: "done",
+          done: true,
+          fundsSeenAt: at(1),
+          lastTickAt: at(4),
+          conversion: { preparedAt: at(2), converted },
+        }),
+      ),
+    );
+    expect(done.status.kind).toBe("claiming");
+    expect(done.converted).toEqual(converted);
+    expect(done.observedAt?.["cash-on-people"]).toBe(at(4));
+
+    // A fork discarded the conversion's block: the worker sends it again.
+    const replaced = reduce(
+      done,
+      worker(
+        at(5),
+        job({
+          phase: "swap",
+          fundsSeenAt: at(1),
+          lastTickAt: at(5),
+          conversion: { preparedAt: at(2) },
+        }),
+      ),
+    );
+    expect(replaced.converted).toBeUndefined();
+    expect(replaced.observedAt?.["cash-on-people"]).toBeUndefined();
+    expect(replaced.status.kind).toBe("claiming");
   });
 });

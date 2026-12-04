@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { environmentFor, ingestHost } from "./environment";
-import { describeError, maskSafe, reasonOf, scrubText, scrubUrl } from "./scrub";
+import { describeError, maskSafe, reasonOf, safeStringify, scrubText, scrubUrl } from "./scrub";
 
 const PROD = "https://prod@o1.ingest.de.sentry.io/1";
 
@@ -86,6 +86,42 @@ describe("the text guards", () => {
 
     // Then
     expect(scrubbed).toBe(`burner ${address} from [redacted: hash]`);
+  });
+
+  it("As a person topping up, an oversized log line is cut short and a key lying across the cut never leaves in part", () => {
+    // Given
+    const text = `${"x ".repeat(1_980)}${"ab".repeat(32)} ${"tail ".repeat(100)}`;
+
+    // When
+    const scrubbed = scrubText(text);
+
+    // Then
+    expect(scrubbed.length).toBeLessThan(4_000);
+    expect(scrubbed.endsWith("…")).toBe(true);
+    expect(scrubbed).not.toMatch(/[0-9a-f]{8}/);
+  });
+
+  it("As a person topping up, a log line names a signing key or a wallet key by mistake and it never leaves, while the address stays", () => {
+    const signingKey = safeStringify({ secretKey: new Uint8Array(64).fill(9) });
+    // An address and a secret key each, in the encodings wallets use.
+    const keys = [
+      { address: "0x4B20993Bc481177ec7E8f571ceCaE8A9e22C02db", secret: `0x${"7".repeat(64)}` },
+      {
+        address: "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq",
+        secret: "K" + "w".repeat(51),
+      },
+      {
+        address: "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM",
+        secret: "5".repeat(43) + "J".repeat(44),
+      },
+    ];
+
+    const scrubbed = keys.map((key) => scrubText(`${key.address} ${key.secret}`));
+
+    expect(scrubText(signingKey)).toBe('{"secretKey":"[redacted: hash]"}');
+    keys.forEach((key, i) => {
+      expect(scrubbed[i]).toMatch(new RegExp(`^${key.address} \\[redacted: (hash|key)\\]$`));
+    });
   });
 
   it("As a person who pasted a recovery phrase, I never have it logged or sent, even inside a sentence", () => {

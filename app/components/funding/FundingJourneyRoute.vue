@@ -4,12 +4,15 @@
 // from a package's handoff or from a top-up opened from the list.
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import type { RecoveryToken } from "@getsome/funding";
+import { useFundingProgressClock } from "../../composables/useFundingProgressClock";
 import { usePurseBalance } from "../../composables/usePurseBalance";
 import { useScreen } from "../../composables/useScreen";
 import { useStateDirector } from "../../composables/useStateDirector";
 import { useVisibilityReconcile } from "../../composables/useVisibilityReconcile";
 import { recoveryChoices } from "../../funding/recovery-deposit";
-import { burnerAddressOf } from "../../funding/requests/model";
+import { burnerAddressOf, depositGone, isDirectDeposit } from "../../funding/requests/model";
+import { directDepositDropped } from "../../funding/requests/views";
+import { TIMELINE_CADENCE_MS } from "../../funding/timeline/timelines";
 import {
   awaitingAnswer,
   recoveryFee,
@@ -25,13 +28,13 @@ import { fmtCash } from "../../utils/cash";
 import { isDemoBuild } from "../../utils/demo";
 import { requestRefKey } from "../../utils/request-index";
 import CancelTopUpScreen from "../screens/CancelTopUpScreen.vue";
+import DepositScreen from "../screens/DepositScreen.vue";
 import JourneySkeleton from "../screens/JourneySkeleton.vue";
 import ScreenShell from "../ui/ScreenShell.vue";
 import RecoverDepositScreen from "../screens/RecoverDepositScreen.vue";
 import RecoverFeeScreen from "../screens/RecoverFeeScreen.vue";
 import RecoverTokenScreen from "../screens/RecoverTokenScreen.vue";
 import RecoverTrappedScreen from "../screens/RecoverTrappedScreen.vue";
-import ReturnFundsScreen from "../screens/ReturnFundsScreen.vue";
 import FundingSettledStatusScreen from "./FundingSettledStatusScreen.vue";
 import { useJourneyQuote } from "../../composables/useJourneyQuote";
 import MeldFeeDetailsScreen from "./routes/MeldFeeDetailsScreen.vue";
@@ -83,17 +86,6 @@ const { quote, cashAmount } = useJourneyQuote(
 watch(quote, (q) => {
   if (!q) showingFees.value = false;
 });
-/** The return-funds drill-in over a refunded journey. Back (toolbar or bottom button) returns. */
-const showingRefund = ref(false);
-// A live state that is no longer failed has no refund to walk through. A journey opened from
-// history has no live state at all, and its guide is driven by the record instead, so the guard
-// only applies while a request is actually on screen.
-watch(
-  () => requests.phase,
-  (phase) => {
-    if (phase !== null && phase !== "failed") showingRefund.value = false;
-  },
-);
 /** The recovery guide over an ended Polkadot top-up, whose funds, if any, are on its own
  *  account. */
 const showingRecovery = ref(false);
@@ -169,7 +161,6 @@ useScreen(() => {
   if (readOnly && props.topUp && !showingFees.value) return "top-up.settled";
   if (waiting.value || unavailable.value) return null;
   if (flow.confirmingCancel) return "top-up.cancel";
-  if (showingRefund.value) return "top-up.refund";
   if (showingRecovery.value) return "top-up.recover-deposit";
   if (recoveryScreen.value === "fee" && recoveryFeeHuman.value !== null)
     return "top-up.recover-fee";
@@ -178,6 +169,9 @@ useScreen(() => {
     return "top-up.recover-trapped";
   }
   if (showingFees.value) return "fees";
+  if (depositAgain.value) {
+    return flow.recoveringDeposit ? "top-up.recover-deposit" : "top-up.deposit";
+  }
   return "top-up.journey";
 });
 /** The host's word on the fee's payment. */
@@ -258,7 +252,6 @@ watch(
     const clear =
       recoveryScreen.value === null &&
       !showingFees.value &&
-      !showingRefund.value &&
       !showingRecovery.value &&
       !flow.confirmingCancel;
     if (wallet && !unused && depositToken.value !== null && clear) {
@@ -319,8 +312,7 @@ if (isDemoBuild()) {
   watch(
     () => flow.previewDrillIn,
     (want) => {
-      if (want === "refund") showingRefund.value = true;
-      else if (want === "recovery-fee") recoveryScreen.value = "fee";
+      if (want === "recovery-fee") recoveryScreen.value = "fee";
       else if (want === "recovery-token") recoveryScreen.value = "token";
       else if (want === "recovery-deposit") recoveryScreen.value = "deposit";
     },
@@ -340,6 +332,27 @@ watch(
   },
 );
 
+/** The clock that turns a dropped direct deposit back into the deposit screen; it runs only while
+ *  a deposit is gone. */
+const now = useFundingProgressClock(() => {
+  const record = requests.foregroundRecord;
+  return record !== null && depositGone(record) ? TIMELINE_CADENCE_MS : null;
+});
+/** The network dropped the buyer's own transfer long enough ago that it will not land: the journey
+ *  asks for it again where it was first asked. It stays there once something the buyer sent since
+ *  is on the account short of the deposit, which ends the wait for the one that left. */
+const depositAgain = computed(() => {
+  const record = requests.foregroundRecord;
+  if (record === null || !isDirectDeposit(record)) return false;
+  if (record.status.kind !== "awaiting-deposit") return false;
+  return directDepositDropped(record, now.value) || !depositGone(record);
+});
+// The deposit's way back closes with the deposit screen: the rest of a short deposit landed, or
+// the request ended.
+watch(depositAgain, (again) => {
+  if (!again) flow.recoveringDeposit = false;
+});
+
 /** The toolbar's title: the drill-ins name themselves, the live journey carries none. */
 const shellTitle = computed(() => {
   if (showingFees.value) return "Fees";
@@ -350,7 +363,7 @@ const shellTitle = computed(() => {
 
 function goBack() {
   if (flow.confirmingCancel) flow.confirmingCancel = false;
-  else if (showingRefund.value) showingRefund.value = false;
+  else if (flow.recoveringDeposit) flow.recoveringDeposit = false;
   else if (showingRecovery.value) showingRecovery.value = false;
   else if (recoveryScreen.value !== null) recoveryScreen.value = null;
   else if (showingFees.value) showingFees.value = false;
@@ -384,8 +397,10 @@ onMounted(async () => {
 
 onUnmounted(() => {
   active = false;
-  // The confirmation belongs to this screen; leaving must not carry it to the next one.
+  // The confirmation and the deposit's way back belong to this screen; leaving must not carry them
+  // to the next one.
   flow.confirmingCancel = false;
+  flow.recoveringDeposit = false;
   if (!readOnly) session.reset();
 });
 </script>
@@ -418,11 +433,10 @@ onUnmounted(() => {
 
     <CancelTopUpScreen
       v-else-if="flow.confirmingCancel"
-      kind="transfer"
+      :kind="requests.foregroundRecord?.route === 'crypto' ? 'deposit' : 'transfer'"
       @confirm="cancelTopUp"
       @keep="flow.confirmingCancel = false"
     />
-    <ReturnFundsScreen v-else-if="showingRefund" :top-up="topUp" @back="showingRefund = false" />
     <RecoverDepositScreen v-else-if="showingRecovery" @back="showingRecovery = false" />
     <RecoverFeeScreen
       v-else-if="recoveryScreen === 'fee' && recoveryFeeHuman !== null"
@@ -455,12 +469,12 @@ onUnmounted(() => {
       :cash-amount="cashAmount"
       @back="showingFees = false"
     />
+    <DepositScreen v-else-if="depositAgain" @cancel="flow.confirmingCancel = true" />
     <template v-else>
       <JourneyScreen
         :top-up="topUp ?? null"
         :purse="purseWord"
         @fees="showingFees = true"
-        @refund="showingRefund = true"
         @recover="showingRecovery = true"
         @recover-from-balance="recoveryScreen = 'fee'"
         @recover-deposit="openRecoveryDeposit"

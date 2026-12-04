@@ -4,14 +4,15 @@
 // that figure and only after the provider's record agrees, a payment whose answer was lost is read
 // off the chain before the provider, the residue goes home through the funding engine only once
 // the payment is out, a sale that ends before its provider is paid sends the whole key home, and a
-// payment that cannot be confirmed stops the job with nothing sent anywhere.
+// payment that cannot be confirmed stops the job with nothing sent anywhere. A direct withdrawal
+// shares the way home: its key takes it when the least its destination may receive cannot land.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { DepositUnpricedError } from "@getsome/funding";
 
 const mocks = vi.hoisted(() => ({
   stored: new Map<string, unknown>(),
   railFor: vi.fn(),
-  payRail: vi.fn(),
   payRailExact: vi.fn(),
   exactPaymentOut: vi.fn(),
   /** What became of a payment seen in a best block. */
@@ -22,8 +23,11 @@ const mocks = vi.hoisted(() => ({
   channel: vi.fn(),
   startFunding: vi.fn(),
   fundingStatus: vi.fn(),
+  amendFunding: vi.fn(),
+  cancelFunding: vi.fn(),
   withdrawTickOnce: vi.fn(),
   chooseRoute: vi.fn(),
+  quoteDepositValue: vi.fn(),
   submits: [] as { args: unknown; options: unknown }[],
   keyFree: 0n,
   /** The key's native at Asset Hub's finalized head, when it lags the best one. */
@@ -55,7 +59,6 @@ vi.mock("../worker/src/host.js", () => ({
 vi.mock("../worker/src/providers.js", () => ({
   PAY_TIMEOUT_MS: 300_000,
   railFor: mocks.railFor,
-  payRail: mocks.payRail,
   payRailExact: mocks.payRailExact,
   exactPaymentOut: mocks.exactPaymentOut,
   paymentOutcome: mocks.paymentOutcome,
@@ -65,6 +68,8 @@ vi.mock("../worker/src/engine.js", () => ({
   CLAIM_UNIT: 10_000n,
   startFunding: mocks.startFunding,
   fundingStatus: mocks.fundingStatus,
+  amendFunding: mocks.amendFunding,
+  cancelFunding: mocks.cancelFunding,
 }));
 
 // The message leg is scripted: what it does to the chain is the withdraw package's own business.
@@ -74,11 +79,13 @@ vi.mock("@getsome/withdraw", async (importOriginal) => ({
 }));
 
 // How the CASH moves to Asset Hub is the chains' answer, and the scripted leg does not read it;
-// the route a stable residue takes home is the PSM's answer, scripted here.
+// the route a stable residue takes home is the PSM's answer, and what a key's balance converts to
+// on its way home the pool's, both scripted here.
 vi.mock("@getsome/funding", async (importOriginal) => ({
   ...(await importOriginal<object>()),
   chooseCashTransfer: async () => "teleport",
   chooseRoute: mocks.chooseRoute,
+  quoteDepositValue: mocks.quoteDepositValue,
 }));
 
 // The residue is read off the key on Asset Hub through a client the engine opens for it: the
@@ -137,6 +144,7 @@ vi.mock("../worker/src/shared.js", async (importOriginal) => {
             },
           },
         },
+        constants: { Balances: { ExistentialDeposit: async () => 1_000_000_000n } },
       }),
       destroy: () => {},
     }),
@@ -159,6 +167,9 @@ const NOW = Date.UTC(2026, 8, 30, 12, 0, 0);
 const DAY = 86_400_000;
 const AMOUNT = "20000000000";
 const DEPOSIT = "14Kt4HmnCzMqUKvWcGZdLaWkLNcL4TcUSXYvKyKdbMhsvRxM";
+
+/** What a key's balance converts to on its way home, unless a test says otherwise. */
+const VALUE = { receive: 6_540_000n, remoteFeeBuffer: 1_200n, keepNativeForFees: 150_000_000n };
 
 const channel = {
   id: "funding-sell-1",
@@ -185,7 +196,7 @@ const handoff = (overrides: Record<string, unknown> = {}) => ({
   peopleParaId: 1004,
   assetHubParaId: 1000,
   poolAccount: "5Pool",
-  slippagePct: 5,
+  slippagePct: 0.5,
   paymentExpiresAt: NOW + DAY,
   channel,
   meld: { baseUrl: "https://adapter.test", productId: "getcash.dot", auth: "personhood" },
@@ -215,7 +226,6 @@ function landedJob(): StoredJob {
     leg: {
       handoff: { id: channel.id, address: DEPOSIT, openedAt: channel.openedAt, expiresAt: 0 },
       paid: false,
-      sweep: { attempts: 0, rejections: 0 },
       exact: { nonce: 0, inFlight: false, balanceBefore: null, rejections: 0 },
       reading: null,
     },
@@ -227,6 +237,11 @@ function landedJob(): StoredJob {
 beforeEach(() => {
   mocks.fundingStatus.mockReset();
   mocks.fundingStatus.mockResolvedValue({ phase: "convert", claim: null });
+  mocks.amendFunding.mockReset();
+  mocks.cancelFunding.mockReset();
+  mocks.quoteDepositValue.mockReset();
+  mocks.quoteDepositValue.mockResolvedValue(VALUE);
+  mocks.keyCash = 0n;
   mocks.keyFreeFinalized = null;
   mocks.paymentOutcome.mockReset();
   mocks.peopleReads.length = 0;
@@ -246,7 +261,6 @@ describe("the worker's side of a fiat sale", () => {
     mocks.stored.clear();
     for (const fn of [
       mocks.railFor,
-      mocks.payRail,
       mocks.payRailExact,
       mocks.exactPaymentOut,
       mocks.status,
@@ -299,7 +313,6 @@ describe("the worker's side of a fiat sale", () => {
     const engine = await engineWith({ "s-1": landedJob() });
     await engine.tickAllWithdraw();
     expect(mocks.channel).toHaveBeenCalledWith("funding-sell-1");
-    expect(mocks.payRail).not.toHaveBeenCalled();
     expect(mocks.payRailExact).toHaveBeenCalledTimes(1);
     const [, paidHandoff, paidAmount, exact] = mocks.payRailExact.mock.calls[0]!;
     expect(paidHandoff).toMatchObject({ id: "funding-sell-1", address: DEPOSIT });
@@ -323,25 +336,40 @@ describe("the worker's side of a fiat sale", () => {
   });
 
   it("sends the residue home through the funding engine once the payment is out", async () => {
+    // A claim unit of CASH is on the key on People before its way home starts.
+    mocks.keyCash = 10_000n;
     const engine = await engineWith({ "s-1": landedJob() });
     await engine.tickAllWithdraw();
+    // Valued as the funding job will read it, under the sale's own bound.
+    expect(mocks.quoteDepositValue).toHaveBeenCalledTimes(1);
+    expect(mocks.quoteDepositValue.mock.calls[0]![0]).toMatchObject({
+      route: { tier: "pool" },
+      deposit: 7_000_000_000n,
+      slippagePct: 0.5,
+      peopleParaId: 1004,
+    });
     expect(mocks.startFunding).toHaveBeenCalledTimes(1);
     expect(mocks.startFunding.mock.calls[0]![0]).toMatchObject({
       sessionId: "s-1/residue",
       label: "wd:eph:meld-bank:1",
       burnerAddress: "5Key",
-      settleAmount: "10000",
+      // The CASH on People and what the PAS converts to: the job is not done before the PAS is
+      // converted.
+      settleAmount: "6550000",
+      remoteFeeBuffer: "1200",
+      keepNativeForFees: "150000000",
       peopleParaId: 1004,
       tier: "pool",
       // Held to the bound the sale went out under, and claimed under ids the purse's payment to
       // the key never used.
-      quoteFloorPct: 5,
+      quoteFloorPct: 0.5,
       claimIdOffset: 1_000_000,
     });
     expect(storedJob().residue).toMatchObject({
       amount: "7000000000",
       returning: true,
       sessionId: "s-1/residue",
+      terms: { settleAmount: "6550000", remoteFeeBuffer: "1200", keepNativeForFees: "150000000" },
     });
     // Once only: the next pass follows the provider and starts nothing more.
     await engine.tickAllWithdraw();
@@ -382,13 +410,12 @@ describe("the worker's side of a fiat sale", () => {
     mocks.paymentOutcome.mockResolvedValue("pending");
     const engine = await engineWith({ "s-1": paidAtBest() });
     await engine.tickAllWithdraw();
-    // The exact payment is judged by the key even in a block too old to name: its nonce keeps a
-    // refund from passing for it.
+    // A block replaced or too old to name says nothing of the payment: the chain is asked for its
+    // effect on the key instead.
     expect(mocks.paymentOutcome).toHaveBeenCalledWith(
       expect.objectContaining({ sessionId: "s-1" }),
       { number: 7, hash: "0xpaid" },
       expect.any(Function),
-      { unknownStands: false },
     );
     // The payment's effect: past its nonce, the balance down by the figure.
     const shows = mocks.paymentOutcome.mock.calls[0]![2] as (key: object) => boolean;
@@ -453,6 +480,14 @@ describe("the worker's side of a fiat sale", () => {
     await engine.tickAllWithdraw();
     expect(mocks.startFunding).not.toHaveBeenCalled();
     expect(storedJob().residue).toEqual({ amount: "200000000", returning: false });
+  });
+
+  it("keeps a residue its own fees would take", async () => {
+    mocks.quoteDepositValue.mockResolvedValue(null);
+    const engine = await engineWith({ "s-1": landedJob() });
+    await engine.tickAllWithdraw();
+    expect(mocks.startFunding).not.toHaveBeenCalled();
+    expect(storedJob().residue).toEqual({ amount: "7000000000", returning: false });
   });
 
   it("stops the job when the payment cannot be confirmed, and sends nothing home", async () => {
@@ -629,10 +664,10 @@ describe("a sale that ends before its provider is paid", () => {
     expect(mocks.startFunding).toHaveBeenCalledTimes(1);
     expect(mocks.startFunding.mock.calls[0]![0]).toMatchObject({
       sessionId: "s-1/residue",
-      settleAmount: "10000",
+      settleAmount: "6540000",
       tier: "pool",
       // Held to the floor the sale itself went out under, the hand-off's.
-      quoteFloorPct: 5,
+      quoteFloorPct: 0.5,
       claimIdOffset: 1_000_000,
     });
     expect(storedJob().residue).toMatchObject({ whole: true, returning: true });
@@ -665,7 +700,7 @@ describe("a sale that ends before its provider is paid", () => {
     await engine.tickAllWithdraw();
     expect(storedJob()).toMatchObject({ phase: "failed", failure: "unfundable" });
     // Held to the hand-off's floor, as every way home is.
-    expect(mocks.startFunding.mock.calls[0]![0]).toMatchObject({ quoteFloorPct: 5 });
+    expect(mocks.startFunding.mock.calls[0]![0]).toMatchObject({ quoteFloorPct: 0.5 });
     expect(storedJob().residue).toMatchObject({ whole: true, returning: true });
   });
 
@@ -727,6 +762,20 @@ describe("a sale that ends before its provider is paid", () => {
     expect(mocks.startFunding).not.toHaveBeenCalled();
     expect(mocks.payRailExact).not.toHaveBeenCalled();
     expect(storedJob().residue).toMatchObject({ whole: true, returning: true });
+  });
+
+  it("starts no way home while the pool cannot price what the key holds, and tries it again", async () => {
+    mocks.channel.mockResolvedValue(closed);
+    mocks.quoteDepositValue.mockRejectedValueOnce(new DepositUnpricedError());
+    const engine = await engineWith({ "s-1": landedJob() });
+    await engine.tickAllWithdraw();
+    expect(mocks.startFunding).not.toHaveBeenCalled();
+    expect(storedJob().residue).toBeUndefined();
+    expect(storedJob().residueError).toMatch(/cannot price/);
+    await engine.tickAllWithdraw();
+    expect(mocks.startFunding).toHaveBeenCalledTimes(1);
+    expect(storedJob().residue).toMatchObject({ whole: true, returning: true });
+    expect(storedJob().residueError).toBeUndefined();
   });
 
   it("gives up a residue read that hangs, and tries it again", async () => {
@@ -1092,6 +1141,98 @@ describe("a sale's way to the provider and back", () => {
     await engine.tickAllWithdraw();
     expect(mocks.startFunding).toHaveBeenCalledTimes(4);
     expect(storedJob().residue.stuck).toBe(true);
+    // Every start carried the terms the way home recorded, sized once.
+    for (const [params] of mocks.startFunding.mock.calls) {
+      expect(params).toMatchObject({ settleAmount: "6540000", remoteFeeBuffer: "1200" });
+    }
+    expect(mocks.quoteDepositValue).toHaveBeenCalledTimes(1);
+  });
+
+  it("sizes the way home again while its funding job waits for a deposit its gate does not take", async () => {
+    const engine = await engineWith({ "s-1": landedJob() });
+    mocks.payRailExact.mockResolvedValue(undefined);
+    await engine.tickAllWithdraw();
+    expect(storedJob().residue.terms).toMatchObject({ settleAmount: "6540000" });
+    // The price fell before the job's gate took the PAS.
+    mocks.fundingStatus.mockResolvedValue({ phase: "await-native", claim: null });
+    mocks.quoteDepositValue.mockResolvedValue({ ...VALUE, receive: 6_100_000n });
+    mocks.amendFunding.mockResolvedValue({ sessionId: "s-1/residue" });
+    await engine.tickAllWithdraw();
+    expect(mocks.amendFunding).toHaveBeenCalledTimes(1);
+    expect(mocks.amendFunding.mock.calls[0]![0]).toMatchObject({
+      sessionId: "s-1/residue",
+      burnerAddress: "5Key",
+      settleAmount: "6100000",
+      remoteFeeBuffer: "1200",
+      keepNativeForFees: "150000000",
+      tier: "pool",
+    });
+    expect(storedJob().residue.terms).toMatchObject({ settleAmount: "6100000" });
+    // The conversion went out since: the job keeps the terms it was sent on, and so does the way
+    // home.
+    mocks.quoteDepositValue.mockResolvedValue({ ...VALUE, receive: 5_900_000n });
+    mocks.amendFunding.mockResolvedValue({ error: "invalid", reason: "no longer waiting" });
+    await engine.tickAllWithdraw();
+    expect(storedJob().residue.terms).toMatchObject({ settleAmount: "6100000" });
+    expect(storedJob().residueError).toBeUndefined();
+    mocks.fundingStatus.mockResolvedValue({ phase: "await-arrival", claim: null });
+    await engine.tickAllWithdraw();
+    expect(mocks.amendFunding).toHaveBeenCalledTimes(2);
+  });
+
+  it("has the way home's job claim the CASH on People once the key holds nothing left to convert", async () => {
+    const engine = await engineWith({ "s-1": landedJob() });
+    mocks.payRailExact.mockResolvedValue(undefined);
+    await engine.tickAllWithdraw();
+    mocks.fundingStatus.mockResolvedValue({ phase: "await-native", claim: null });
+    mocks.quoteDepositValue.mockResolvedValue(null);
+    mocks.keyCash = 10_000n;
+    // A job that took its deposit meanwhile keeps the terms it was sent on.
+    mocks.amendFunding.mockResolvedValue({ error: "invalid", reason: "no longer waiting" });
+    await engine.tickAllWithdraw();
+    expect(storedJob().residue.terms).toMatchObject({ settleAmount: "6540000" });
+    mocks.amendFunding.mockResolvedValue({ sessionId: "s-1/residue" });
+    await engine.tickAllWithdraw();
+    // One claim unit, which the CASH on People already meets, and no figure for a gate.
+    const amended = mocks.amendFunding.mock.calls[1]![0];
+    expect(amended).toMatchObject({ sessionId: "s-1/residue", settleAmount: "10000" });
+    expect(amended.remoteFeeBuffer).toBeUndefined();
+    expect(storedJob().residue).toMatchObject({ amount: "21000000000", returning: true });
+    expect(storedJob().residue.terms).toBeUndefined();
+    expect(mocks.cancelFunding).not.toHaveBeenCalled();
+    // Claim-only from here: it is not sized again.
+    await engine.tickAllWithdraw();
+    expect(mocks.amendFunding).toHaveBeenCalledTimes(2);
+  });
+
+  it("cancels the way home's job and ends it once the key holds nothing anywhere", async () => {
+    const engine = await engineWith({ "s-1": landedJob() });
+    mocks.payRailExact.mockResolvedValue(undefined);
+    mocks.status.mockResolvedValue({ status: "complete" });
+    await engine.tickAllWithdraw();
+    await engine.tickAllWithdraw();
+    expect(storedJob()).toMatchObject({ done: true, residue: { returning: true } });
+    mocks.fundingStatus.mockResolvedValue({ phase: "await-native", claim: null });
+    mocks.keyFree = 0n;
+    mocks.quoteDepositValue.mockClear();
+    // A job that took a deposit meanwhile is not cancelled, and is followed on.
+    mocks.cancelFunding.mockResolvedValueOnce({ phase: "swap" });
+    await engine.tickAllWithdraw();
+    expect(storedJob().residue).toMatchObject({ returning: true });
+    mocks.cancelFunding.mockResolvedValue({ phase: "failed", failure: "cancelled" });
+    await engine.tickAllWithdraw();
+    expect(mocks.cancelFunding).toHaveBeenLastCalledWith({ sessionId: "s-1/residue" });
+    expect(mocks.amendFunding).not.toHaveBeenCalled();
+    // An empty key is not valued.
+    expect(mocks.quoteDepositValue).not.toHaveBeenCalled();
+    expect(storedJob().residue).toMatchObject({
+      amount: "21000000000",
+      returning: false,
+      sessionId: "s-1/residue",
+    });
+    expect(storedJob().residueError).toBeUndefined();
+    // Nothing is owed any more: the next pass has no work, and holds no keep-alive.
+    expect(await engine.tickAllWithdraw()).toMatchObject({ ticked: 0, holding: 0 });
   });
 
   it("leaves the way home stuck at once when its program trapped, with no start again", async () => {
@@ -1151,13 +1292,17 @@ describe("a sale's way to the provider and back", () => {
     expect(storedJob().leg.handoff.expiresAt).toBe(later);
   });
 
-  it("refuses the stand-in sale's hand-off on a live network", async () => {
+  it("refuses the stand-in sale's hand-off and the demo skip on a live network", async () => {
     vi.doMock("@getsome/core", async (importOriginal) => {
       const actual = await importOriginal<typeof import("@getsome/core")>();
       return { ...actual, NETWORK: { ...actual.NETWORK, testnet: false } };
     });
     const engine = await engineWith({});
     expect(await engine.startWithdraw(handoff({ meld: { offline: true } }))).toMatchObject({
+      error: "invalid",
+      reason: expect.stringMatching(/test network/),
+    });
+    expect(await engine.skipWithdrawRail({ sessionId: "s-1" })).toMatchObject({
       error: "invalid",
       reason: expect.stringMatching(/test network/),
     });
@@ -1228,13 +1373,42 @@ describe("a sale that fails before its provider is paid", () => {
     expect(storedJob().residue).toEqual({ whole: true, returning: false });
   });
 
+  it("starts no way home for a key whose fees would take what it holds, with under a claim unit on People", async () => {
+    mocks.quoteDepositValue.mockResolvedValue(null);
+    mocks.keyCash = 9_999n;
+    const engine = await engineWith({ "s-1": failedWith("rejected") });
+    await engine.tickAllWithdraw();
+    expect(mocks.startFunding).not.toHaveBeenCalled();
+    expect(storedJob().residue).toEqual({ whole: true, returning: false });
+    expect(await engine.tickAllWithdraw()).toMatchObject({ ticked: 0, holding: 0 });
+  });
+
+  it("sends the CASH home from People when the fees would take what is on Asset Hub", async () => {
+    mocks.quoteDepositValue.mockResolvedValue(null);
+    mocks.keyCash = 99_000_000n;
+    const engine = await engineWith({ "s-1": failedWith("rejected") });
+    await engine.tickAllWithdraw();
+    expect(mocks.startFunding).toHaveBeenCalledTimes(1);
+    expect(mocks.startFunding.mock.calls[0]![0]).toMatchObject({ settleAmount: "10000" });
+    expect(storedJob().residue).toMatchObject({ whole: true, returning: true });
+    expect(storedJob().residue.terms).toBeUndefined();
+  });
+
   it("sends the CASH home from People when nothing reached Asset Hub", async () => {
     mocks.keyFree = 0n;
     mocks.keyCash = 99_000_000n;
     const engine = await engineWith({ "s-1": failedWith("rejected") });
     await engine.tickAllWithdraw();
     expect(mocks.startFunding).toHaveBeenCalledTimes(1);
+    // Nothing to convert: one claim unit, which the CASH on People already meets.
+    expect(mocks.startFunding.mock.calls[0]![0]).toMatchObject({ settleAmount: "10000" });
+    expect(mocks.quoteDepositValue).not.toHaveBeenCalled();
     expect(storedJob().residue).toMatchObject({ whole: true, returning: true });
+    expect(storedJob().residue.terms).toBeUndefined();
+    // Nor is it sized while its job waits.
+    mocks.fundingStatus.mockResolvedValue({ phase: "await-native", claim: null });
+    await engine.tickAllWithdraw();
+    expect(mocks.amendFunding).not.toHaveBeenCalled();
   });
 
   it("keeps a sale off the fifteen-minute clock once its PAS has landed", async () => {
@@ -1449,6 +1623,12 @@ describe("a sale on the PSM tier, in USDT", () => {
   });
 
   it("sends the USDT residue home on the mint route the worker chose for it", async () => {
+    mocks.quoteDepositValue.mockResolvedValue({
+      receive: 26_800_000n,
+      remoteFeeBuffer: 1_200n,
+      keepNativeForFees: 0n,
+      quotedDeposit: 27_000_000n,
+    });
     const engine = await engineWith({ "s-1": psmJob() });
     await engine.tickAllWithdraw();
     expect(mocks.payRailExact).toHaveBeenCalledTimes(1);
@@ -1465,7 +1645,10 @@ describe("a sale on the PSM tier, in USDT", () => {
       tier: "psm",
       external: "USDT",
       feeRate: 5_000,
-      quoteFloorPct: 5,
+      // The fixed-rate gate takes the deposit that was valued.
+      settleAmount: "26800000",
+      quotedDeposit: "27000000",
+      quoteFloorPct: 0.5,
       claimIdOffset: 1_000_000,
     });
     expect(storedJob().residue).toEqual({
@@ -1473,6 +1656,12 @@ describe("a sale on the PSM tier, in USDT", () => {
       returning: true,
       sessionId: "s-1/residue",
       route: { tier: "psm", external: "USDT", feeRate: 5_000 },
+      terms: {
+        settleAmount: "26800000",
+        remoteFeeBuffer: "1200",
+        keepNativeForFees: "0",
+        quotedDeposit: "27000000",
+      },
     });
   });
 
@@ -1483,5 +1672,89 @@ describe("a sale on the PSM tier, in USDT", () => {
     expect(mocks.chooseRoute).not.toHaveBeenCalled();
     expect(mocks.startFunding).not.toHaveBeenCalled();
     expect(storedJob().residue).toEqual({ amount: "99999", returning: false });
+  });
+});
+
+describe("a direct withdrawal held to the least its destination may receive", () => {
+  beforeEach(() => {
+    mocks.stored.clear();
+    mocks.startFunding.mockReset();
+    mocks.startFunding.mockResolvedValue({ sessionId: "s-1/residue" });
+    mocks.withdrawTickOnce.mockReset();
+    // The CASH is still on the key on People; nothing of it reached Asset Hub.
+    mocks.keyFree = 0n;
+    mocks.keyToken = 0n;
+    mocks.keyCash = 99_000_000n;
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const { channel: _channel, meld: _meld, ...sale } = handoff();
+  const direct = { ...sale, rail: "direct", landingHex: hash32(0xaa), minLanding: "19000000000" };
+
+  /** The job between the swap and the XCM, as stored between wakes. */
+  const converting = (): StoredJob => ({
+    v: 1,
+    ...direct,
+    phase: "convert",
+    landed: false,
+    done: false,
+    createdAt: NOW - DAY,
+    armedAt: NOW - DAY,
+    lastTickAt: null,
+    state: { attempts: 1, rejections: 0, submitted: false, fundsSeenAt: NOW - DAY, workedMs: 0 },
+    leg: { handoff: null, paid: false, reading: null },
+    txs: [],
+  });
+
+  it("hands the message leg the hand-off's minimum, and sends the key home whole when it can no longer land", async () => {
+    const { CommitmentUnfundableError } = await import("@getsome/withdraw");
+    let held: bigint | undefined;
+    mocks.withdrawTickOnce.mockImplementation(
+      async (input: { minLanding: () => Promise<bigint> }) => {
+        held = await input.minLanding();
+        throw new CommitmentUnfundableError(held - 1n, held);
+      },
+    );
+    const engine = await engineWith({ "s-1": converting() });
+    await engine.tickAllWithdraw();
+    expect(held).toBe(19_000_000_000n);
+    expect(storedJob()).toMatchObject({ phase: "failed", failure: "unfundable" });
+    expect(mocks.startFunding).toHaveBeenCalledTimes(1);
+    expect(storedJob().residue).toMatchObject({ whole: true, returning: true });
+    // Over for good: a re-sent hand-off does not send it out again.
+    expect(await engine.startWithdraw(direct)).toMatchObject({ phase: "failed" });
+    await engine.tickAllWithdraw();
+    expect(mocks.withdrawTickOnce).toHaveBeenCalledTimes(1);
+  });
+
+  it("sends home what a sale that missed its floor left on the key's Asset Hub account: the CASH, ahead of the native that travelled with it, or the native a stable's first hop bought", async () => {
+    const { CommitmentUnfundableError } = await import("@getsome/withdraw");
+    mocks.withdrawTickOnce.mockRejectedValue(new CommitmentUnfundableError(0n, 19_000_000_000n));
+    mocks.keyCash = 0n;
+    const missed = [
+      [{}, { cash: 4_995_779n, native: 2_000_000_000n }, { tier: "dotusd" }],
+      [{ external: "USDC" }, { cash: 0n, native: 24_220_959_884n }, { tier: "pool" }],
+    ] as const;
+    for (const [sale, onKey, route] of missed) {
+      mocks.keyToken = onKey.cash;
+      mocks.keyFree = onKey.native;
+      const engine = await engineWith({ "s-1": { ...converting(), ...sale } });
+      await engine.tickAllWithdraw();
+      expect(storedJob().residue, route.tier).toMatchObject({ whole: true, returning: true });
+      expect(storedJob().residue.route, route.tier).toEqual(route);
+    }
+  });
+
+  it("leaves the key where it is after any other failure, for the user to send again", async () => {
+    for (const failure of ["rejected", "timeout", "held"]) {
+      const engine = await engineWith({ "s-1": { ...converting(), phase: "failed", failure } });
+      expect(await engine.tickAllWithdraw(), failure).toMatchObject({ ticked: 0 });
+      expect(mocks.startFunding, failure).not.toHaveBeenCalled();
+      expect(storedJob().residue, failure).toBeUndefined();
+    }
   });
 });

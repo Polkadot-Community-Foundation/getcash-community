@@ -1,52 +1,70 @@
-// Which rail a source runs on in the live world: Chainflip's for a swap source, delivering the
-// route's deposit token to the burner, and the manual rail for a direct deposit or a fiat source.
+// Which rail a direct deposit runs on in the live world: the manual rail for the route's token.
+// And the headroom its ask is sized with: the route's own, where a card payment takes the pool
+// tier's.
 
-import { describe, expect, it, vi } from "vitest";
-import type { GetQuoteV2Args } from "@getsome/chainflip";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { SourceId } from "@getsome/core";
 import type { ConversionRoute } from "@getsome/funding";
 
-const { asked } = vi.hoisted(() => ({ asked: [] as GetQuoteV2Args[] }));
-vi.mock("../lib/chainflip-backend", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../lib/chainflip-backend")>()),
-  // Chainflip at a linear rate, recording what it was asked for.
-  mainnetSdk: async () => ({
-    getQuoteV2: async (args: GetQuoteV2Args) => {
-      asked.push(args);
-      const egress = (BigInt(args.amount) * 4_000_000n).toString();
-      return { quotes: [{ type: "REGULAR", egressAmount: egress, ingressAmount: args.amount }] };
-    },
-    requestDepositAddressV2: async () => ({}),
-    getStatusV2: async () => ({}),
-    getSwapLimits: async () => ({ minimumSwapAmounts: {} }),
-  }),
+const sizing = vi.hoisted(() => ({
+  estimateFundingSizing: vi.fn(),
+  estimateStableFundingSizing: vi.fn(),
+  sizeNativeBudget: vi.fn(),
+}));
+vi.mock("../lib/funding-fees", () => ({
+  estimateFundingSizing: sizing.estimateFundingSizing,
+  estimatePsmFundingSizing: vi.fn(),
+  estimateStableFundingSizing: sizing.estimateStableFundingSizing,
+  estimateDotUsdFundingSizing: vi.fn(),
+}));
+vi.mock("../lib/host-chain", () => ({
+  ASSET_HUB: "asset-hub",
+  PEOPLE: "people",
+  connectChain: async () => ({}),
+  evictChains: () => {},
+}));
+vi.mock("@getsome/funding", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@getsome/funding")>()),
+  sizeNativeBudget: sizing.sizeNativeBudget,
 }));
 
-import { railFor } from "../lib/coinage";
+import { createCoinageSession, railFor } from "../lib/coinage";
 
 const POOL: ConversionRoute = { tier: "pool" };
+const USDC_POOL: ConversionRoute = { tier: "pool", external: "USDC" };
 const PSM: ConversionRoute = { tier: "psm", external: "USDT", feeRate: 0 };
 
 describe("railFor", () => {
-  it("runs a swap source on Chainflip, delivering the token the route deposits", async () => {
-    asked.length = 0;
-    const native = await railFor("btc", POOL);
-    await native.getQuote({ sourceId: "btc", target: { amount: 10n ** 12n, decimals: 10 } });
-    expect(asked[0]).toMatchObject({ srcAsset: "BTC", destChain: "Assethub", destAsset: "DOT" });
-
-    asked.length = 0;
-    const stable = await railFor("btc", PSM);
-    await stable.getQuote({ sourceId: "btc", target: { amount: 100_000_000n, decimals: 6 } });
-    expect(asked[0]).toMatchObject({ srcAsset: "BTC", destChain: "Assethub", destAsset: "USDT" });
+  it("runs on the manual rail for the route's token", () => {
+    expect(railFor(PSM).sources()[0]?.sourceId).toBe("usdt-assethub");
+    expect(railFor(POOL).sources()[0]?.sourceId).toBe("dot-assethub");
   });
+});
 
-  it("refuses a route whose token Chainflip cannot deliver", async () => {
-    await expect(railFor("btc", { tier: "pool", external: "USDC" })).rejects.toThrow(
-      "Chainflip cannot deliver USDC",
-    );
-  });
+describe("createCoinageSession", () => {
+  afterEach(() => vi.restoreAllMocks());
 
-  it("runs every other source on the manual rail for the route's token", async () => {
-    expect((await railFor("usdt-assethub", PSM)).sources()[0]?.sourceId).toBe("usdt-assethub");
-    expect((await railFor("meld-card", POOL)).sources()[0]?.sourceId).toBe("dot-assethub");
+  it.each<[string, SourceId, ConversionRoute, number]>([
+    ["a direct stable through the pools", "usdc-assethub", USDC_POOL, 0.5],
+    ["the direct native", "dot-assethub", POOL, 1],
+    ["a card's stable through the pools", "meld-card", USDC_POOL, 1],
+  ])("sizes %s with its headroom", async (_name, sourceId, route, slippagePct) => {
+    // The session is stopped at its sizing: only the headroom it sizes with is read.
+    const ask = route === POOL ? sizing.sizeNativeBudget : sizing.estimateStableFundingSizing;
+    ask.mockReset().mockRejectedValue(new Error("sized"));
+    sizing.estimateFundingSizing.mockResolvedValue(null);
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    await expect(
+      createCoinageSession({
+        amount: 10_000_000n,
+        sourceId,
+        route,
+        tradeN: 1,
+        hostLocalStorage: {},
+        deriveEntropy: async () => ({ ok: true, value: new Uint8Array(32).fill(7) }),
+        worker: { isAvailable: () => true, call: async () => ({}) as never },
+      }),
+    ).rejects.toThrow("sized");
+    expect(ask).toHaveBeenCalledWith(expect.objectContaining({ slippagePct }));
   });
 });
