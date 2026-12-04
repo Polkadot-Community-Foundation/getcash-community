@@ -211,16 +211,15 @@ runs:
         pnpm typecheck:packages
         pnpm typecheck
 
-    # These tests exercise paths only a testnet build has (Skip, the simulated Meld payment, a
-    # testnet swap), so on another network's facts they fail by design. Everything else runs
-    # again, including the check that such a build is no demo.
+    # These tests exercise paths only a testnet build has (Skip, the simulated Meld payment), so
+    # on another network's facts they fail by design. Everything else runs again, including the
+    # check that such a build is no demo.
     - name: Unit tests on the chain facts in chain-overlay
       if: inputs.chain-overlay != ''
       shell: bash
       run: |
         set -euo pipefail
         testnet_only=(
-          "a lane sale's provider checks Chainflip's channel and Meld's sale before the key pays"
           "simulateMeldPayment walks one step at a time, never two at once"
           "simulateMeldPayment walks the payment from the widget to the deposit, in order"
           "Skip on a hosted Meld top-up hides on the widget's press, before the transfer is out, as on every other Skip"
