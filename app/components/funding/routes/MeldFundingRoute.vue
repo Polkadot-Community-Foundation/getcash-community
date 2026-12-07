@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // Meld route for card and bank. Card picks the region, sees the quote, then pays on the
 // provider's page, outside the app. Bank prices the transfer first and opens its request on
-// Continue, then shows the provider's details for the buyer to pay from their own banking app.
+// Continue, then the provider's page with the details to pay from the buyer's own banking app.
 // Both hand off to the journey once the payment is approved, asserted, or fails.
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { corridorOptions, type CountryOption } from "~~/lib/supported";
@@ -22,8 +22,8 @@ import { useJourneyQuote } from "../../../composables/useJourneyQuote";
 import CancelTopUpScreen from "../../screens/CancelTopUpScreen.vue";
 import CurrencySelectScreen from "./CurrencySelectScreen.vue";
 import MeldBankTransferScreen from "./MeldBankTransferScreen.vue";
-import MeldCardPayment from "./MeldCardPayment.vue";
 import MeldFeeDetailsScreen from "./MeldFeeDetailsScreen.vue";
+import MeldPayPage from "./MeldPayPage.vue";
 import MeldPayScreen from "./MeldPayScreen.vue";
 import ScreenShell from "../../ui/ScreenShell.vue";
 
@@ -268,7 +268,7 @@ onUnmounted(() => {
       <p class="text-body-m text-fg-secondary">Opening your top-up…</p>
     </div>
     <!-- Bank: both steps in one component, with the drill-ins laid over them. It stays mounted
-           behind them — re-creating it would reload the provider's details page. -->
+           behind them, so a request being opened keeps its progress. -->
     <template v-else-if="isBank">
       <MeldFeeDetailsScreen
         v-if="showingFees"
@@ -291,6 +291,8 @@ onUnmounted(() => {
         v-show="!showingFees && !showingCurrency"
         :country="selectedCountry"
         :step="bankStep"
+        :quote="quote"
+        :cash-amount="cashAmount"
         @fees="showingFees = true"
         @currency="showingCurrency = true"
         @continue="bankStep = 'details'"
@@ -307,8 +309,9 @@ onUnmounted(() => {
       @confirm="cancelTopUp"
       @keep="flow.confirmingCancel = false"
     />
-    <MeldCardPayment
+    <MeldPayPage
       v-else-if="paying"
+      method="card"
       :quote="quote"
       :cash-amount="cashAmount"
       :cancellable="canCancel"

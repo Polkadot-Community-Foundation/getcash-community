@@ -2256,9 +2256,9 @@ export const useSessionStore = defineStore("session", () => {
     await requests.markDepositSkipped(foregroundRef);
   }
 
-  /** The buyer finished in the widget: the stamp hands the screen over to the journey now, not on
-   *  `transaction_seen`, which can precede a 3DS/OTP challenge that still needs the iframe.
-   *  Persisted before returning; a re-open reads it to keep the paid widget hidden. */
+  /** The buyer finished on the provider's page: the stamp hands the screen over to the journey
+   *  now, not on `transaction_seen`, which can precede a 3DS/OTP challenge still to be answered
+   *  there. Persisted before returning; a re-open reads it to keep the paid page hidden. */
   async function markMeldSubmitted(): Promise<void> {
     if (foregroundRef === null || requests.meldSubmitted) return;
     await requests.markMeldSubmitted(foregroundRef);
@@ -2313,7 +2313,7 @@ export const useSessionStore = defineStore("session", () => {
         at: Date.now(),
         result: { status },
       });
-    // The buyer finishes in the widget: the journey takes over from the iframe.
+    // The buyer finishes on the provider's page: the journey takes over.
     void markMeldSubmitted();
     // The provider sees the transaction, then approves it.
     const play = () => {

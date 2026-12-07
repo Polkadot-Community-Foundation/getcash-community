@@ -5,7 +5,7 @@
 // The two rails need different screens here, because the payment is made in different places. A
 // card is paid on the provider's page, outside the app. A bank transfer is paid in the buyer's own
 // banking app, from details the provider's page only displays — nothing can observe it, so the
-// transfer's own screen keeps its details up until the provider reports the payment moving.
+// transfer's own screen keeps the way to them up until the provider reports the payment moving.
 import { computed, onMounted, onUnmounted, ref } from "vue";
 import { useJourneyQuote } from "../../../composables/useJourneyQuote";
 import { useMeldHandoff } from "../../../composables/useMeldHandoff";
@@ -20,8 +20,8 @@ import { useRequestsStore } from "../../../stores/requests";
 import { useSessionStore } from "../../../stores/session";
 import CancelTopUpScreen from "../../screens/CancelTopUpScreen.vue";
 import MeldBankTransferScreen from "./MeldBankTransferScreen.vue";
-import MeldCardPayment from "./MeldCardPayment.vue";
 import MeldFeeDetailsScreen from "./MeldFeeDetailsScreen.vue";
+import MeldPayPage from "./MeldPayPage.vue";
 import ScreenShell from "../../ui/ScreenShell.vue";
 import { devLog } from "~~/lib/log";
 
@@ -177,14 +177,17 @@ onUnmounted(() => {
       v-else-if="isBank"
       :country="country"
       step="details"
+      :quote="quote"
+      :cash-amount="cashAmount"
       :cancellable="canCancel"
       @fees="showingFees = true"
       @cancel="flow.confirmingCancel = true"
       @leave="emit('back')"
     />
 
-    <MeldCardPayment
+    <MeldPayPage
       v-else
+      method="card"
       :quote="quote"
       :cash-amount="cashAmount"
       :cancellable="canCancel"

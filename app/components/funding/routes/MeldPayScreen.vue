@@ -3,7 +3,7 @@
 // page. The method is fixed by the route; the region is the buyer's only choice. A price that
 // could not be had takes the whole screen, in the two steps every quote screen shows.
 import { computed, onMounted, ref, watch } from "vue";
-import { ArrowUpRight, ChevronRight } from "lucide-vue-next";
+import { ChevronRight } from "lucide-vue-next";
 import { useSessionStore } from "../../../stores/session";
 import { isMethodDown, methodMinimum, namedCountry } from "~~/lib/supported";
 import { detectCountry } from "../../../composables/useDetectedCountry";
@@ -11,7 +11,6 @@ import { fmtFiat, isMoneyAmount } from "../../../utils/money";
 import { fiatAmountRejected, fiatOutOfRange } from "../../../funding/out-of-range";
 import { sessionFailed } from "../../../funding/session-failure";
 import type { FundingRoute } from "../../../funding/selection";
-import { asName } from "../../../funding/top-up-projection";
 import DetailRows from "../../ui/DetailRows.vue";
 import PillButton from "../../ui/PillButton.vue";
 import RateErrorScreen from "../../ui/RateErrorScreen.vue";
@@ -21,6 +20,7 @@ import SkeletonBlock from "../../ui/SkeletonBlock.vue";
 import SkeletonRow from "../../ui/SkeletonRow.vue";
 import AmountOutOfRange from "../AmountOutOfRange.vue";
 import MethodUnavailable from "../MethodUnavailable.vue";
+import MeldContinueLabel from "./MeldContinueLabel.vue";
 import { devLog } from "~~/lib/log";
 import { trackAction } from "~~/lib/telemetry";
 import { cashAmount } from "../../../utils/cash";
@@ -120,12 +120,6 @@ const quoteRows = computed(() => {
     { label: "You’ll receive", value: cashAmount(session.amountHuman) },
     { label: "Arrives", value: arrivesText.value },
   ];
-});
-
-/** The provider whose page Continue opens, once the quote names one. */
-const provider = computed(() => {
-  const name = session.quoted?.provider;
-  return name ? asName(name) : null;
 });
 
 const starting = ref(false);
@@ -245,11 +239,7 @@ async function next() {
     <template #actions>
       <PillButton class="w-full" :disabled="!canContinue" @click="next">
         <template v-if="starting">Starting…</template>
-        <span v-else-if="provider" class="flex items-center justify-center gap-2">
-          Continue to {{ provider }}
-          <ArrowUpRight class="size-5" aria-hidden="true" />
-        </span>
-        <template v-else>Continue</template>
+        <MeldContinueLabel v-else />
       </PillButton>
       <PoweredBy provider="Meld" />
     </template>
