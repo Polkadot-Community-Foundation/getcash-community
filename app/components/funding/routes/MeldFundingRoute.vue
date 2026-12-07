@@ -97,7 +97,7 @@ useScreen(() => {
   if (session.resuming) return null;
   if (showingCurrency.value) return "region";
   if (showingFees.value) return "fees";
-  if (paying.value) return "top-up.card.widget";
+  if (paying.value) return "top-up.card.provider-page";
   return isBank ? "top-up.bank" : "top-up.card";
 });
 // The payment stage supersedes the drill-in (its template branch wins). Without this, a flow that

@@ -84,7 +84,7 @@ export interface MeldSessionResult {
   readonly externalSessionId: string;
   /** The provider-hosted pay page where card or bank details are captured. */
   readonly widgetUrl: string;
-  /** Meld's own hosted widget for this session, when returned. The app prefers it for the embed. */
+  /** Meld's own hosted widget for this session, when returned. The app opens it in preference. */
   readonly meldWidgetUrl?: string;
   /**
    * When this session stops being payable, in epoch ms. Absent when the rail published no expiry.
@@ -209,7 +209,7 @@ export interface MeldEndpointConfig {
   baseUrl: string;
   /** Idempotency key per session create. Defaults to a key derived from the purchase intent. */
   idempotencyKey?: () => string;
-  /** Where the embedded widget lands the buyer on completion; forwarded to Meld's redirectUrl. */
+  /** Where the provider sends the buyer on completion; forwarded to Meld's redirectUrl. */
   redirectUrl?: string;
   /** Proves the caller: `devAdapterFetch` or `personhoodAdapterFetch`. Defaults to global fetch. */
   fetchImpl?: typeof fetch;
@@ -426,7 +426,7 @@ function toQuoteEntries(raw: Record<string, unknown>[]): MeldQuoteEntry[] {
     }));
 }
 
-/** `value` when it is an `https:` URL, the only kind a widget frame may load. */
+/** `value` when it is an `https:` URL, the only kind the app opens. */
 export function httpsUrl(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
   try {

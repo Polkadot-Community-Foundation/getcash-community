@@ -276,13 +276,7 @@ const {
   opening: pageOpening,
   failure: pageFailure,
   open: openPage,
-} = useProviderPage(() => {
-  const current = record.value;
-  const url = widgetUrl.value;
-  return current === null || url === null
-    ? null
-    : { url, opened: () => requests.markProviderPageOpened(current.ref) };
-});
+} = useProviderPage(() => widgetUrl.value);
 
 /** Cancel is offered until the balance is asked: from then on the seller may already be approving
  *  the payment. */

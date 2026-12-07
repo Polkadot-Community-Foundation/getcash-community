@@ -1527,8 +1527,8 @@ export const useRequestsStore = defineStore("requests", () => {
   }
 
   // The Meld poll's views, read from the record on screen.
-  /** The Meld payment's stage: `waiting` while the buyer is on the widget, `receiving` once the
-   *  buyer left it, `complete` when settled. */
+  /** The Meld payment's stage: `waiting` while the buyer is on the provider's page, `receiving`
+   *  once the buyer left it, `complete` when settled. */
   const meldStage = computed(() =>
     foregroundRecord.value ? meldStageOf(foregroundRecord.value) : null,
   );
@@ -1551,17 +1551,17 @@ export const useRequestsStore = defineStore("requests", () => {
   });
   /** True when the failure is a refund (money taken then returned), not a plain decline. */
   const meldRefunded = computed(() => meldFailureCode.value === "refunded");
-  /** True once the buyer finished in the widget. */
+  /** True once the buyer finished on the provider's page. */
   const meldSubmitted = computed(() => foregroundRecord.value?.meldSubmittedAt !== undefined);
   /** Demo only: true once Skip was pressed for the request on screen, so it is never offered again. */
   const depositSkipped = computed(() => foregroundRecord.value?.depositSkippedAt !== undefined);
   /** True once the buyer submitted or the payment completed and the journey took over from the
-   *  widget. */
+   *  provider's page. */
   const meldHandedOff = computed(() =>
     foregroundRecord.value ? meldHandedOffOf(foregroundRecord.value) : false,
   );
   /** The rail filed a transaction for the request on screen that the buyer has not been seen to
-   *  pay, and its pay page is still open: the widget stays up. */
+   *  pay, and its pay page is still open: the way back to it stays up. */
   const meldAwaitingBuyer = computed(() =>
     foregroundRecord.value ? meldAwaitingBuyerOf(foregroundRecord.value, tick.value) : false,
   );
@@ -2104,14 +2104,9 @@ export const useRequestsStore = defineStore("requests", () => {
     });
   }
 
-  /** The buyer finished the provider's widget; the stamp is on the host before this resolves. */
+  /** The buyer finished on the provider's page; the stamp is on the host before this resolves. */
   function markMeldSubmitted(ref: RequestRef): Promise<void> {
     return observe(ref, { source: "user", at: requestsNow(), event: "meld-submitted" });
-  }
-
-  /** The provider's page was opened outside the app. */
-  function markProviderPageOpened(ref: RequestRef): Promise<void> {
-    return observe(ref, { source: "user", at: requestsNow(), event: "provider-page-opened" });
   }
 
   /** Demo Skip was pressed; the stamp is on the host before this resolves, so a re-open never
@@ -3651,7 +3646,6 @@ export const useRequestsStore = defineStore("requests", () => {
     requestRecoveryPayment,
     pickRecoveryToken,
     markMeldSubmitted,
-    markProviderPageOpened,
     markDepositSkipped,
     cancelWithdrawal,
     retryWithdrawal,

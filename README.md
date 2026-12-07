@@ -19,7 +19,7 @@ background worker, both published to bulletin/DotNS.
 ### Two executables
 
 The **surface** (`app/`, `lib/`) is what the user sees. It quotes, shows a deposit address or
-opens the provider's widget, and tracks the request. The **worker** (`worker/`) runs in the
+opens the provider's page, and tracks the request. The **worker** (`worker/`) runs in the
 background inside the host. Once a deposit has landed, the surface hands the job to the
 worker. The worker takes the deposit at Asset Hub's best block, whoever sent it: a fork that
 drops the deposit drops the conversion built on it too, and a dropped transfer usually lands

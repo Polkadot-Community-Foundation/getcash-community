@@ -649,10 +649,6 @@ function applyUser(record: WithdrawalRecord, observation: UserObservation): With
         message: "the price moved past what the sale promised its provider",
         recoverable: false,
       });
-    case "provider-page-opened":
-      return record.sale !== undefined && saleBeforePurse(record)
-        ? { ...record, sale: { ...record.sale, pageOpenedAt: at } }
-        : record;
     case "meld-submitted":
     case "deposit-skipped":
     case "deposit-accepted":

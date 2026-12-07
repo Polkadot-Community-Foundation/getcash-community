@@ -734,8 +734,6 @@ function applyUser(record: TopUpRecord, observation: UserObservation): TopUpReco
     }
     case "meld-submitted":
       return record.meldSubmittedAt === undefined ? { ...record, meldSubmittedAt: at } : record;
-    case "provider-page-opened":
-      return { ...record, meldPageOpenedAt: at };
     case "deposit-skipped":
       return record.depositSkippedAt === undefined ? { ...record, depositSkippedAt: at } : record;
     case "deposit-accepted": {

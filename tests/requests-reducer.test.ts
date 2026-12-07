@@ -883,17 +883,6 @@ describe("request reducer: top-up transitions", () => {
     // The adapter's clock runs ahead of this device's.
     expect(reduce(unsubmitted, back(at(2), at(9))).meldSubmittedAt).toBe(at(2));
   });
-
-  it("a provider-page-opened user event keeps the latest opening", () => {
-    const open = (time: number): Observation => ({
-      source: "user",
-      at: time,
-      event: "provider-page-opened",
-    });
-    const opened = reduce(card(), open(at(1)));
-    expect(opened.meldPageOpenedAt).toBe(at(1));
-    expect(reduce(opened, open(at(2))).meldPageOpenedAt).toBe(at(2));
-  });
 });
 
 describe("request reducer: top-up timeline facts", () => {
