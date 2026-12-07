@@ -1,9 +1,9 @@
 <script setup lang="ts">
-// The Meld package's first screen: region, the quote it produced, and Continue into the provider
-// widget. The method is fixed by the route; the region is the buyer's only choice. A price that
+// The Meld package's first screen: region, the quote it produced, and Continue to the provider's
+// page. The method is fixed by the route; the region is the buyer's only choice. A price that
 // could not be had takes the whole screen, in the two steps every quote screen shows.
 import { computed, onMounted, ref, watch } from "vue";
-import { ChevronRight } from "lucide-vue-next";
+import { ArrowUpRight, ChevronRight } from "lucide-vue-next";
 import { useSessionStore } from "../../../stores/session";
 import { isMethodDown, methodMinimum, namedCountry } from "~~/lib/supported";
 import { detectCountry } from "../../../composables/useDetectedCountry";
@@ -11,6 +11,7 @@ import { fmtFiat, isMoneyAmount } from "../../../utils/money";
 import { fiatAmountRejected, fiatOutOfRange } from "../../../funding/out-of-range";
 import { sessionFailed } from "../../../funding/session-failure";
 import type { FundingRoute } from "../../../funding/selection";
+import { asName } from "../../../funding/top-up-projection";
 import DetailRows from "../../ui/DetailRows.vue";
 import PillButton from "../../ui/PillButton.vue";
 import RateErrorScreen from "../../ui/RateErrorScreen.vue";
@@ -121,6 +122,12 @@ const quoteRows = computed(() => {
   ];
 });
 
+/** The provider whose page Continue opens, once the quote names one. */
+const provider = computed(() => {
+  const name = session.quoted?.provider;
+  return name ? asName(name) : null;
+});
+
 const starting = ref(false);
 const canContinue = computed(
   () =>
@@ -140,6 +147,7 @@ async function next() {
   startError.value = null;
   try {
     await session.start();
+    void session.openMeldPayPage();
   } catch (e) {
     devLog("meld", "could not start the payment", e, "warn");
     startError.value = sessionFailed(e, {
@@ -236,7 +244,12 @@ async function next() {
 
     <template #actions>
       <PillButton class="w-full" :disabled="!canContinue" @click="next">
-        {{ starting ? "Starting…" : "Continue" }}
+        <template v-if="starting">Starting…</template>
+        <span v-else-if="provider" class="flex items-center justify-center gap-2">
+          Continue to {{ provider }}
+          <ArrowUpRight class="size-5" aria-hidden="true" />
+        </span>
+        <template v-else>Continue</template>
       </PillButton>
       <PoweredBy provider="Meld" />
     </template>

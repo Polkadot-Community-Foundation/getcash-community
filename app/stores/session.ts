@@ -24,6 +24,7 @@ import {
   type DepositValue,
   type FundingStep,
 } from "@getsome/funding";
+import { useProviderPage } from "../composables/useProviderPage";
 import { depositWindowFor } from "../funding/config";
 import { formatFundingAmount } from "../funding/selection";
 import {
@@ -518,6 +519,7 @@ export const useSessionStore = defineStore("session", () => {
     meldFundingRequestId = null;
     meldServiceProvider = null;
     meldStatusClient = null;
+    meldPayPage.failure.value = null;
     cancelNotice.value = null;
     sub?.unsubscribe();
     sub = null;
@@ -2353,6 +2355,13 @@ export const useSessionStore = defineStore("session", () => {
     return fromRail ?? meldResumeWidgetUrl.value;
   });
 
+  /** The pay page of the request on screen, opened outside the app. */
+  const meldPayPage = useProviderPage(() => {
+    const url = meldPayUrl.value;
+    const ref = foregroundRef;
+    return url && ref !== null ? { url, opened: () => requests.markProviderPageOpened(ref) } : null;
+  });
+
   /** Starts the store's poll of the Meld payment's status for the request on screen. Idempotent;
    *  a no-op until the request has a ref, a client and a funding-request id. */
   function pollMeldStatus(): void {
@@ -2569,6 +2578,8 @@ export const useSessionStore = defineStore("session", () => {
     meldResumeWidgetUrl,
     meldPayUrlPending,
     meldPayUrl,
+    meldPayPageOpening: meldPayPage.opening,
+    meldPayPageFailure: meldPayPage.failure,
     loading,
     resuming,
     faucetState,
@@ -2607,6 +2618,7 @@ export const useSessionStore = defineStore("session", () => {
     revealDepositSecret,
     simulateMeldPayment,
     pollMeldStatus,
+    openMeldPayPage: meldPayPage.open,
     markMeldSubmitted,
     approveClaim,
     retry,
