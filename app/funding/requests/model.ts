@@ -706,6 +706,8 @@ export interface MeldSale {
   /** The adapter's last word on the sale, and the provider's own. */
   status?: string;
   providerStatus?: string;
+  /** When the provider sent the seller back from its page. */
+  returnedAt?: number;
 }
 
 /** One read of a sale as the adapter reports it. */
@@ -716,6 +718,8 @@ export interface MeldSaleReading {
   /** The provider named another address, or restated the amount or asset, after the deposit it
    *  disclosed. */
   depositConflictAt?: number;
+  /** When the provider sent the seller back to the adapter's return page. */
+  buyerReturnedAt?: number;
 }
 
 /** What the store extracts from one withdrawal job in the worker's blob. */
@@ -868,6 +872,8 @@ export type Observation =
       provider: "meld";
       result: SwapStatusResult;
       delayed?: boolean;
+      /** When the provider sent the buyer back to the adapter's return page. */
+      buyerReturnedAt?: number;
     }
   | { source: "provider"; at: number; provider: "meld"; unreachable: true }
   | { source: "provider"; at: number; provider: "meld"; gone: true; message: string }
@@ -1099,7 +1105,7 @@ export const railSawPayment = (record: Pick<TopUpRecord, "rail">): boolean =>
   record.rail.stage === "delivered";
 
 /** The buyer has paid: the rail reports the deposit at or past `received`, or the buyer finished
- *  the provider's widget. Such a request never expires, however long the funds take to land. */
+ *  on the provider's page. Such a request never expires, however long the funds take to land. */
 export const buyerPaid = (record: Pick<TopUpRecord, "rail" | "meldSubmittedAt">): boolean =>
   railSawPayment(record) || record.meldSubmittedAt !== undefined;
 
