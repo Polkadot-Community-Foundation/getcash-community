@@ -519,7 +519,7 @@ function applyWorker(record: TopUpRecord, at: number, job: WorkerJobView | null)
 }
 
 function applyProviderResult(record: TopUpRecord, observation: ProviderResult): TopUpRecord {
-  const { at, result } = observation;
+  const { at, result, buyerReturnedAt } = observation;
   // The record's own rail keeps its provider; a poll never rewrites it.
   const rail = mergeRail(
     record.rail,
@@ -531,6 +531,10 @@ function applyProviderResult(record: TopUpRecord, observation: ProviderResult): 
     at,
   );
   let next = witnessed(railed, { provider: { status: result.status, at } });
+  // The adapter's clock, never later than this device's.
+  if (buyerReturnedAt !== undefined && next.meldSubmittedAt === undefined) {
+    next = { ...next, meldSubmittedAt: Math.min(buyerReturnedAt, at) };
+  }
   if (rail.stage !== "failed" && stageRank(rail.stage) >= stageRank("received")) {
     // The rail reports the buyer paid; a payment reported after the window closed re-opens the
     // request.
@@ -730,6 +734,8 @@ function applyUser(record: TopUpRecord, observation: UserObservation): TopUpReco
     }
     case "meld-submitted":
       return record.meldSubmittedAt === undefined ? { ...record, meldSubmittedAt: at } : record;
+    case "provider-page-opened":
+      return { ...record, meldPageOpenedAt: at };
     case "deposit-skipped":
       return record.depositSkippedAt === undefined ? { ...record, depositSkippedAt: at } : record;
     case "deposit-accepted": {

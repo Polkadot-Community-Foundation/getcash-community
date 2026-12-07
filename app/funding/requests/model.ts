@@ -387,6 +387,8 @@ export interface TopUpRecord {
    *  concluded journey names it, and a refund is theirs to trace. */
   meldServiceProvider?: string;
   meldSubmittedAt?: number;
+  /** When the provider's page was last opened outside the app. */
+  meldPageOpenedAt?: number;
   /** Demo only: when Skip was pressed, so a re-open never offers Skip again for this request. */
   depositSkippedAt?: number;
   depositAddress?: string;
@@ -706,6 +708,10 @@ export interface MeldSale {
   /** The adapter's last word on the sale, and the provider's own. */
   status?: string;
   providerStatus?: string;
+  /** When the provider's page was last opened outside the app. */
+  pageOpenedAt?: number;
+  /** When the provider sent the seller back from its page. */
+  returnedAt?: number;
 }
 
 /** One read of a sale as the adapter reports it. */
@@ -716,6 +722,8 @@ export interface MeldSaleReading {
   /** The provider named another address, or restated the amount or asset, after the deposit it
    *  disclosed. */
   depositConflictAt?: number;
+  /** When the provider sent the seller back to the adapter's return page. */
+  buyerReturnedAt?: number;
 }
 
 /** What the store extracts from one withdrawal job in the worker's blob. */
@@ -868,6 +876,8 @@ export type Observation =
       provider: "meld";
       result: SwapStatusResult;
       delayed?: boolean;
+      /** When the provider sent the buyer back to the adapter's return page. */
+      buyerReturnedAt?: number;
     }
   | { source: "provider"; at: number; provider: "meld"; unreachable: true }
   | { source: "provider"; at: number; provider: "meld"; gone: true; message: string }
@@ -889,6 +899,7 @@ export type Observation =
   | { source: "user"; at: number; event: "cancelled"; depositExpiresAt: number }
   | { source: "user"; at: number; event: "retry" }
   | { source: "user"; at: number; event: "meld-submitted" }
+  | { source: "user"; at: number; event: "provider-page-opened" }
   | { source: "user"; at: number; event: "deposit-skipped" }
   /** The buyer took the mismatch sheet's offer: the request now asks for what arrived and pays
    *  out what that converts to. */

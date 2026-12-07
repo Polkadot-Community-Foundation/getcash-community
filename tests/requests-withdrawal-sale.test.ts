@@ -307,6 +307,41 @@ describe("a fiat sale in KYC", () => {
   });
 });
 
+describe("a fiat sale's page outside the app", () => {
+  const session = (buyerReturnedAt: number): MeldSaleReading => ({
+    status: "session_opened",
+    buyerReturnedAt,
+  });
+  const open = (time: number): Observation => ({
+    source: "user",
+    at: time,
+    event: "provider-page-opened",
+  });
+
+  it("keeps when the provider sent the seller back, once", () => {
+    const back = reduce(sale(), read(at(2), session(at(1)))) as WithdrawalRecord;
+    expect(back.sale?.returnedAt).toBe(at(1));
+    expect(back.status.kind).toBe("awaiting-payment");
+    expect(reduce(back, read(at(4), session(at(3))))).toBe(back);
+    // The adapter's clock runs ahead of this device's.
+    const ahead = reduce(sale(), read(at(2), session(at(9)))) as WithdrawalRecord;
+    expect(ahead.sale?.returnedAt).toBe(at(2));
+  });
+
+  it("keeps when the page was last opened, until the purse is asked", () => {
+    const opened = reduce(reduce(sale(), open(at(1))), open(at(2))) as WithdrawalRecord;
+    expect(opened.sale?.pageOpenedAt).toBe(at(2));
+    const asked = reduce(reduce(opened, read(at(5), disclosed())), {
+      source: "user",
+      at: at(6),
+      event: "payment-requested",
+      attempt: 0,
+      id: "pay-1",
+    });
+    expect(reduce(asked, open(at(7)))).toBe(asked);
+  });
+});
+
 describe("a fiat sale past KYC, before the balance is asked", () => {
   const known = () => reduce(sale(), read(at(5), disclosed())) as WithdrawalRecord;
 

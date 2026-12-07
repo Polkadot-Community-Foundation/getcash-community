@@ -392,7 +392,14 @@ function applySale(record: WithdrawalRecord, observation: SaleObservation): With
   if (sale === undefined || record.rail.provider !== "meld") return record;
   const { at, sale: reading } = observation;
   const status = { status: reading.status, providerStatus: reading.providerStatus };
-  const unchanged = sale.status === status.status && sale.providerStatus === status.providerStatus;
+  // The adapter's clock, never later than this device's.
+  const returnedAt =
+    sale.returnedAt ??
+    (reading.buyerReturnedAt === undefined ? undefined : Math.min(reading.buyerReturnedAt, at));
+  const unchanged =
+    sale.status === status.status &&
+    sale.providerStatus === status.providerStatus &&
+    sale.returnedAt === returnedAt;
   const next: WithdrawalRecord = unchanged
     ? record
     : {
@@ -403,6 +410,7 @@ function applySale(record: WithdrawalRecord, observation: SaleObservation): With
           ...(reading.providerStatus === undefined
             ? {}
             : { providerStatus: reading.providerStatus }),
+          ...(returnedAt === undefined ? {} : { returnedAt }),
         },
       };
   if (!saleBeforePurse(next)) return next;
@@ -641,6 +649,10 @@ function applyUser(record: WithdrawalRecord, observation: UserObservation): With
         message: "the price moved past what the sale promised its provider",
         recoverable: false,
       });
+    case "provider-page-opened":
+      return record.sale !== undefined && saleBeforePurse(record)
+        ? { ...record, sale: { ...record.sale, pageOpenedAt: at } }
+        : record;
     case "meld-submitted":
     case "deposit-skipped":
     case "deposit-accepted":

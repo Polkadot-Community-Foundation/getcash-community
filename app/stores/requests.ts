@@ -741,6 +741,7 @@ function saleReadingOf(result: MeldStatusResult): MeldSaleReading {
     ...(result.depositConflictAt === undefined
       ? {}
       : { depositConflictAt: result.depositConflictAt }),
+    ...(result.buyerReturnedAt === undefined ? {} : { buyerReturnedAt: result.buyerReturnedAt }),
     ...(deposit === undefined
       ? {}
       : {
@@ -2108,6 +2109,11 @@ export const useRequestsStore = defineStore("requests", () => {
     return observe(ref, { source: "user", at: requestsNow(), event: "meld-submitted" });
   }
 
+  /** The provider's page was opened outside the app. */
+  function markProviderPageOpened(ref: RequestRef): Promise<void> {
+    return observe(ref, { source: "user", at: requestsNow(), event: "provider-page-opened" });
+  }
+
   /** Demo Skip was pressed; the stamp is on the host before this resolves, so a re-open never
    *  offers Skip again for this request. */
   function markDepositSkipped(ref: RequestRef): Promise<void> {
@@ -2343,6 +2349,9 @@ export const useRequestsStore = defineStore("requests", () => {
         at,
         result,
         delayed: result.delayed === true,
+        ...(result.buyerReturnedAt === undefined
+          ? {}
+          : { buyerReturnedAt: result.buyerReturnedAt }),
       });
       return "ok";
     } catch (e) {
@@ -3642,6 +3651,7 @@ export const useRequestsStore = defineStore("requests", () => {
     requestRecoveryPayment,
     pickRecoveryToken,
     markMeldSubmitted,
+    markProviderPageOpened,
     markDepositSkipped,
     cancelWithdrawal,
     retryWithdrawal,
