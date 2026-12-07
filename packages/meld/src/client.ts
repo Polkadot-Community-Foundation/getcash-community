@@ -146,6 +146,9 @@ export interface MeldStatusResult {
   readonly serviceProviderWidgetUrl?: string;
   readonly widgetUrl?: string;
   readonly expiresAt?: number;
+  /** When the provider sent the buyer back to the adapter's return page, epoch ms. Says nothing
+   *  about whether a payment was made. */
+  readonly buyerReturnedAt?: number;
   /** The terms the request was opened with. Reported for every row, live or concluded. */
   readonly walletAddress?: string;
   readonly fiat?: string;
@@ -568,6 +571,9 @@ export function createMeldClient(config: MeldEndpointConfig): MeldClientLike & M
       ...(serviceProviderWidgetUrl !== undefined ? { serviceProviderWidgetUrl } : {}),
       ...(widgetUrl !== undefined ? { widgetUrl } : {}),
       ...(typeof funding.expiresAt === "number" ? { expiresAt: funding.expiresAt } : {}),
+      ...(typeof funding.buyerReturnedAt === "number"
+        ? { buyerReturnedAt: funding.buyerReturnedAt }
+        : {}),
       // The terms the row was opened with. Reported for concluded rows too.
       ...(funding.walletAddress != null ? { walletAddress: String(funding.walletAddress) } : {}),
       ...(funding.fiat != null ? { fiat: String(funding.fiat) } : {}),
