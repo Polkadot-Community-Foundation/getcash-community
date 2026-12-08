@@ -291,6 +291,18 @@ describe("the exact payment", () => {
     );
     expect(floor).toBe(20_000_000n + 1_250n + 70_000n);
   });
+
+  it("sizes the floor of a dotUSD payment as a stable's, the fee priced into it and its min_balance kept", async () => {
+    const { input } = world([]);
+    const floor = await exactPaymentFloor(
+      input.assetHubApi,
+      KEY,
+      DEPOSIT,
+      20_000_000n,
+      TOKENS.DOTUSD,
+    );
+    expect(floor).toBe(20_000_000n + 1_250n + 70_000n);
+  });
 });
 
 describe("an earlier attempt, read from the chain alone", () => {

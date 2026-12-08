@@ -513,12 +513,13 @@ export function withdrawalRouteOf(sourceId: string | undefined): "crypto" | "car
 }
 
 /** The worker's steps between the payment and the arrival on Asset Hub. */
-export type SendingStep = Exclude<WithdrawStep, "await-cash" | "done">;
+export type SendingStep = Exclude<WithdrawStep, "await-cash" | "done"> | "deliver";
 export const SENDING_STEP_ORDER = {
   swap: 0,
   convert: 1,
   "await-arrival": 2,
   redeem: 3,
+  deliver: 4,
 } satisfies Record<SendingStep, number>;
 export const isSendingStep = (step: string): step is SendingStep =>
   Object.hasOwn(SENDING_STEP_ORDER, step);

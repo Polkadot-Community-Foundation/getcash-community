@@ -19,16 +19,15 @@
 // again there: still one nonce, still never twice.
 
 import type { PolkadotSigner } from "polkadot-api";
-import type { TokenSpec } from "@getsome/core";
+import { TOKENS, type TokenSpec } from "@getsome/core";
 import {
+  asLocation,
   describeDispatchError,
   includedInBlock,
   isStable,
   priceNativeFeeIn,
   signedOrigin,
-  stableLocation,
-  stableTxOptions,
-  type Stable,
+  type Location,
 } from "@getsome/funding";
 import { bounded } from "./bounded";
 import type { AssetHubApi } from "./fees";
@@ -48,13 +47,23 @@ export const residueReturnFloor = (token: TokenSpec): bigint => {
   return isStable(token.symbol) ? unit : unit / 10n;
 };
 
-/** The stable the key pays in and is charged in, by its token-table symbol and pallet-assets id;
- *  null for the native. A pallet-assets token that is not a stable cannot pay its own fee, so no
- *  payment is made in it. */
-function stableOf(token: TokenSpec): { symbol: Stable; assetHubId: number } | null {
-  if (token.assetHubId === undefined) return null;
-  if (!isStable(token.symbol)) throw new Error(`no exact payment can be made in ${token.symbol}`);
-  return { symbol: token.symbol, assetHubId: token.assetHubId };
+/** A pallet-assets token that pays its own fee: its symbol, its id and the location the fee is
+ *  charged and priced under. */
+interface FeeAsset {
+  symbol: string;
+  assetHubId: number;
+  location: Location;
+}
+
+/** `token` as the asset the key pays in and is charged in, a stable or dotUSD; null for the
+ *  native. Any other pallet-assets token cannot pay its own fee, so no payment is made in it. */
+function feeAssetOf(token: TokenSpec): FeeAsset | null {
+  const { symbol, assetHubId } = token;
+  if (assetHubId === undefined) return null;
+  if (!isStable(symbol) && assetHubId !== TOKENS.DOTUSD.assetHubId) {
+    throw new Error(`no exact payment can be made in ${symbol}`);
+  }
+  return { symbol, assetHubId, location: asLocation(token.location) };
 }
 
 /** Cross-tick memory for the payment. The driver persists it; `payExactOnce` mutates it. */
@@ -130,18 +139,18 @@ export function buildExactPay(api: AssetHubApi, to: string, amount: bigint, toke
   return api.tx.Assets.transfer_keep_alive({ id: token.assetHubId, target, amount });
 }
 
-/** The options a payment in `token` is signed and priced with: a stable charges the fee in
- *  itself, the native needs nothing. */
+/** The options a payment in `token` is signed and priced with: a stable or dotUSD charges the fee
+ *  in itself, the native needs nothing. */
 const feeOptionsOf = (token: TokenSpec): Record<string, unknown> => {
-  const stable = stableOf(token);
-  return stable === null ? {} : stableTxOptions(stable.symbol);
+  const asset = feeAssetOf(token);
+  return asset === null ? {} : { asset: asset.location };
 };
 
 /**
  * The least the key must hold of `token` on Asset Hub to pay `amount` to `to`: the amount, the
- * transfer's fee with headroom, priced into a stable through its pool, and what the key keeps to
- * stay alive: the existential deposit in the native, the asset's min_balance in a stable, read
- * live. The sale is held to it before anything leaves People.
+ * transfer's fee with headroom, priced into a stable or dotUSD through its pool, and what the key
+ * keeps to stay alive: the existential deposit in the native, the asset's min_balance otherwise,
+ * read live. The sale is held to it before anything leaves People.
  */
 export async function exactPaymentFloor(
   api: AssetHubApi,
@@ -150,27 +159,22 @@ export async function exactPaymentFloor(
   amount: bigint,
   token: TokenSpec,
 ): Promise<bigint> {
-  const stable = stableOf(token);
+  const asset = feeAssetOf(token);
   const feeNative = await buildExactPay(api, to, amount, token).getEstimatedFees(
     from,
     feeOptionsOf(token) as never,
   );
   const [fee, keep] = await Promise.all([
-    stable === null
-      ? feeNative
-      : priceNativeFeeIn(api, stableLocation(stable.symbol), feeNative, stable.symbol),
-    stable === null ? api.constants.Balances.ExistentialDeposit() : minBalanceOf(api, stable),
+    asset === null ? feeNative : priceNativeFeeIn(api, asset.location, feeNative, asset.symbol),
+    asset === null ? api.constants.Balances.ExistentialDeposit() : minBalanceOf(api, asset),
   ]);
   return amount + (fee * BigInt(100 + PAY_FEE_HEADROOM_PCT)) / 100n + keep;
 }
 
-/** A stable's `min_balance` on Asset Hub, below which an account of it is reaped. */
-async function minBalanceOf(
-  api: AssetHubApi,
-  stable: { symbol: Stable; assetHubId: number },
-): Promise<bigint> {
-  const details = await api.query.Assets.Asset.getValue(stable.assetHubId);
-  if (details === undefined) throw new Error(`${stable.symbol} is not an asset on Asset Hub`);
+/** The asset's `min_balance` on Asset Hub, below which an account of it is reaped. */
+async function minBalanceOf(api: AssetHubApi, asset: FeeAsset): Promise<bigint> {
+  const details = await api.query.Assets.Asset.getValue(asset.assetHubId);
+  if (details === undefined) throw new Error(`${asset.symbol} is not an asset on Asset Hub`);
   return details.min_balance;
 }
 

@@ -278,6 +278,18 @@ export async function quoteDirectReceive(amount: bigint, sale: ConversionRoute):
   return stable;
 }
 
+/** What a direct withdrawal of `amount` CASH through `sale` brings to its destination, base units
+ *  of the asset it lands: what the sale lands on the key, less what the key's transfer on to the
+ *  destination costs it. The PSM tier's batch pays the destination itself, so what it lands is the
+ *  figure. 0 when nothing lands or the cost takes all of it. */
+export async function quoteDirectDelivery(amount: bigint, sale: ConversionRoute): Promise<bigint> {
+  const now = await saleNow(amount, sale);
+  if (now === null) return 0n;
+  if (sale.tier === "psm") return now.expected;
+  const cost = await paymentCost(now.api, now.expected, depositTokenOf(sale));
+  return now.expected > cost ? now.expected - cost : 0n;
+}
+
 // A fiat sale promises its provider an exact figure before the seller's KYC and pays it after, out
 // of a sale on Asset Hub that only runs then. On the pool tier that sale is held to the program's
 // floor of DEFAULT_WITHDRAW_SLIPPAGE_PCT below the quote of its moment, so the figure is what the
