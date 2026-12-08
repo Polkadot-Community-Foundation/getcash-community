@@ -20,7 +20,7 @@ const ARRIVAL_MS = MINUTE;
 
 /** The expected time `T` of each phase per rail, in ms. Initial values: measure them. */
 const NOMINAL: Readonly<Record<WithdrawalRailProvider, readonly [number, ...number[]]>> = {
-  // The direct rail lands with the XCM itself: its arrival absorbs the send.
+  // The direct rail has no provider: the key's step after the arrival is timed apart.
   direct: [90 * SECOND, ARRIVAL_MS],
   // A payout the provider settles in its own time, a bank's included.
   meld: [90 * SECOND, ARRIVAL_MS, 5 * MINUTE, 10 * MINUTE, HOUR, 23 * HOUR],

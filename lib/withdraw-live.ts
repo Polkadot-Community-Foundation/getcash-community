@@ -34,6 +34,7 @@ import {
   DEFAULT_WITHDRAW_SLIPPAGE_PCT,
   estimateDirectFeesCash,
   estimateRedeemFeeCash,
+  exactPaymentCost,
   exactPaymentFloor,
   PASEO_PEOPLE_POOL_ACCOUNT,
   PEOPLE_NATIVE,
@@ -370,16 +371,8 @@ export interface MeldSaleSize {
 
 /** What paying `amount` of `token` out of the key costs beyond the amount, as the worker holds
  *  the sale to it: the transfer's fee with its headroom and what the key keeps to stay alive. */
-async function paymentCost(api: AssetHubApi, amount: bigint, token: TokenSpec): Promise<bigint> {
-  const floor = await exactPaymentFloor(
-    api,
-    FEE_ESTIMATE_ACCOUNT,
-    FEE_ESTIMATE_ACCOUNT,
-    amount,
-    token,
-  );
-  return floor - amount;
-}
+const paymentCost = (api: AssetHubApi, amount: bigint, token: TokenSpec): Promise<bigint> =>
+  exactPaymentCost(api, FEE_ESTIMATE_ACCOUNT, FEE_ESTIMATE_ACCOUNT, amount, token);
 
 /** The figure a sale of `amount` CASH through `sale` promises its provider, in the sale's token,
  *  and what it should send back. Throws when nothing is left for the figure. */
