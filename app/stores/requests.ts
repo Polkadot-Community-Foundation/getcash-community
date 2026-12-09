@@ -1564,6 +1564,8 @@ export const useRequestsStore = defineStore("requests", () => {
   const meldRefunded = computed(() => meldFailureCode.value === "refunded");
   /** True once the buyer finished on the provider's page. */
   const meldSubmitted = computed(() => foregroundRecord.value?.meldSubmittedAt !== undefined);
+  /** True once the provider sent the buyer back from its page, paid or not. */
+  const meldReturned = computed(() => foregroundRecord.value?.meldReturnedAt !== undefined);
   /** Demo only: true once Skip was pressed for the request on screen, so it is never offered again. */
   const depositSkipped = computed(() => foregroundRecord.value?.depositSkippedAt !== undefined);
   /** True once the buyer submitted or the payment completed and the journey took over from the
@@ -3647,6 +3649,7 @@ export const useRequestsStore = defineStore("requests", () => {
     meldFailureCode,
     meldRefunded,
     meldSubmitted,
+    meldReturned,
     depositSkipped,
     meldHandedOff,
     meldAwaitingBuyer,
