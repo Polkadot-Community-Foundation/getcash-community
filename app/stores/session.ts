@@ -24,6 +24,7 @@ import {
   type DepositValue,
   type FundingStep,
 } from "@getsome/funding";
+import { useProviderPage } from "../composables/useProviderPage";
 import { depositWindowFor } from "../funding/config";
 import { formatFundingAmount } from "../funding/selection";
 import {
@@ -162,7 +163,7 @@ export interface ActiveFlowRecord {
   /** Timestamp of the first deposit seen on the burner. */
   funded?: number;
   /**
-   * Meld: when the buyer finished the provider widget. A re-open resumes onto the conversion
+   * Meld: when the buyer finished on the provider's page. A re-open resumes onto the conversion
    * screen.
    */
   meldSubmittedAt?: number;
@@ -319,6 +320,9 @@ function meldMintFeeFiat(raw: MeldQuoteRaw, sizing: PsmFundingSizing): string | 
 /** Half a cent: below this the split and the total still round to the same figure. */
 const FEE_SPLIT_TOLERANCE = 0.005;
 
+const CANCEL_UNCONFIRMED =
+  "Couldn't confirm this top-up can still be cancelled, so nothing was cancelled. Please try again.";
+
 /**
  * Reports a rail total its own components do not account for.
  *
@@ -407,7 +411,7 @@ export const useSessionStore = defineStore("session", () => {
   /** The selected country's corridor: its resolved fiat and the methods it routes. Null when
    *  discovery is unreachable. */
   const meldCorridor = shallowRef<SupportedCorridor | null>(null);
-  /** The provider widget URL recovered when resuming a Meld request; null unless a resume found a
+  /** The provider's page recovered when resuming a Meld request; null unless a resume found a
    *  live one. */
   const meldResumeWidgetUrl = ref<string | null>(null);
   /** True while a re-opened request is still asking the adapter for its pay page. Absence of a
@@ -518,6 +522,7 @@ export const useSessionStore = defineStore("session", () => {
     meldFundingRequestId = null;
     meldServiceProvider = null;
     meldStatusClient = null;
+    meldPayPage.failure.value = null;
     cancelNotice.value = null;
     sub?.unsubscribe();
     sub = null;
@@ -757,7 +762,7 @@ export const useSessionStore = defineStore("session", () => {
     const [first, ...rest] = methodsFor(corridor, uiMethod);
     if (first === undefined) return { unavailable: true, corridor };
     const meldBaseUrl = import.meta.env.VITE_MELD_BASE_URL as string | undefined;
-    // Land the widget on the adapter's frameable return page.
+    // Where the provider sends the buyer when they are done.
     const redirectUrl = meldBaseUrl ? `${meldBaseUrl}/meld/return` : undefined;
     const baseClient = meldBaseUrl
       ? createMeldClient({
@@ -996,7 +1001,7 @@ export const useSessionStore = defineStore("session", () => {
     }
     loading.value = true;
     try {
-      // Mock world: quote, session and widget are real; settlement is simulated by the harness.
+      // Mock world: quote, session and provider page are real; settlement is simulated by the harness.
       if (!isHosted()) {
         // The tier first: the rail is built for the asset the tier delivers.
         const route = await chooseQuoteRoute(amountBase.value);
@@ -2254,9 +2259,9 @@ export const useSessionStore = defineStore("session", () => {
     await requests.markDepositSkipped(foregroundRef);
   }
 
-  /** The buyer finished in the widget: the stamp hands the screen over to the journey now, not on
-   *  `transaction_seen`, which can precede a 3DS/OTP challenge that still needs the iframe.
-   *  Persisted before returning; a re-open reads it to keep the paid widget hidden. */
+  /** The buyer finished on the provider's page: the stamp hands the screen over to the journey
+   *  now, not on `transaction_seen`, which can precede a 3DS/OTP challenge still to be answered
+   *  there. Persisted before returning; a re-open reads it to keep the paid page hidden. */
   async function markMeldSubmitted(): Promise<void> {
     if (foregroundRef === null || requests.meldSubmitted) return;
     await requests.markMeldSubmitted(foregroundRef);
@@ -2277,7 +2282,7 @@ export const useSessionStore = defineStore("session", () => {
   }
 
   /**
-   * Demo Skip: play the whole fiat payment through, from the buyer leaving the widget to the
+   * Demo Skip: play the whole fiat payment through, from the buyer leaving the provider's page to the
    * provider settling, instead of dropping a deposit on the burner mid-journey.
    *
    * Skipping straight to the deposit left the timeline starting halfway: the payment steps never
@@ -2311,7 +2316,7 @@ export const useSessionStore = defineStore("session", () => {
         at: Date.now(),
         result: { status },
       });
-    // The buyer finishes in the widget: the journey takes over from the iframe.
+    // The buyer finishes on the provider's page: the journey takes over.
     void markMeldSubmitted();
     // The provider sees the transaction, then approves it.
     const play = () => {
@@ -2332,7 +2337,7 @@ export const useSessionStore = defineStore("session", () => {
 
   /** The provider's hosted pay page for the request on screen, or null. */
   const meldPayUrl = computed<string | null>(() => {
-    // Hidden once the buyer finished the widget.
+    // None once the buyer finished there.
     if (requests.meldSubmitted) return null;
     // And once the record is past the buyer: the provider approved, or money moved. Only with a
     // record to read, so a request still being re-opened is not taken for a lapsed one.
@@ -2352,6 +2357,9 @@ export const useSessionStore = defineStore("session", () => {
         : undefined;
     return fromRail ?? meldResumeWidgetUrl.value;
   });
+
+  /** The pay page of the request on screen, opened outside the app. */
+  const meldPayPage = useProviderPage(() => meldPayUrl.value);
 
   /** Starts the store's poll of the Meld payment's status for the request on screen. Idempotent;
    *  a no-op until the request has a ref, a client and a funding-request id. */
@@ -2412,8 +2420,7 @@ export const useSessionStore = defineStore("session", () => {
         if (verdict === "unconfirmed") {
           // A read that did not answer says nothing about the money: nothing was cancelled, and
           // the screen that asked stays put, so it has to say why the cancel didn't take.
-          cancelNotice.value =
-            "Couldn't confirm this top-up can still be cancelled, so nothing was cancelled. Please try again.";
+          cancelNotice.value = CANCEL_UNCONFIRMED;
           devLog(
             "coinage",
             "cancel declined: could not confirm the burner is empty",
@@ -2427,8 +2434,9 @@ export const useSessionStore = defineStore("session", () => {
       // payable page for this request, so its link could still be paid against a top-up the buyer
       // was told was over. If the adapter refuses because a payment is already on its way, respect
       // it and keep the request: telling the buyer it is cancelled while their money moves is the
-      // one thing not to say. A transport error fails open (a still-served page is the pre-existing
-      // behaviour), so a dead adapter never strands the cancel.
+      // one thing not to say. An adapter that could not ask the provider withdrew nothing, so
+      // nothing is cancelled here either. A transport error fails open (a still-served page is the
+      // pre-existing behaviour), so a dead adapter never strands the cancel.
       const meldRequestId = meldFundingRequestId;
       if (meldStatusClient !== null && meldRequestId !== null) {
         try {
@@ -2443,6 +2451,16 @@ export const useSessionStore = defineStore("session", () => {
             devLog(
               "meld",
               "cancel refused by the adapter: a payment is already in flight",
+              undefined,
+              "warn",
+            );
+            return false;
+          }
+          if (outcome.outcome === "unconfirmed") {
+            cancelNotice.value = CANCEL_UNCONFIRMED;
+            devLog(
+              "meld",
+              "cancel declined: the adapter could not ask the provider",
               undefined,
               "warn",
             );
@@ -2569,6 +2587,8 @@ export const useSessionStore = defineStore("session", () => {
     meldResumeWidgetUrl,
     meldPayUrlPending,
     meldPayUrl,
+    meldPayPageOpening: meldPayPage.opening,
+    meldPayPageFailure: meldPayPage.failure,
     loading,
     resuming,
     faucetState,
@@ -2607,6 +2627,7 @@ export const useSessionStore = defineStore("session", () => {
     revealDepositSecret,
     simulateMeldPayment,
     pollMeldStatus,
+    openMeldPayPage: meldPayPage.open,
     markMeldSubmitted,
     approveClaim,
     retry,

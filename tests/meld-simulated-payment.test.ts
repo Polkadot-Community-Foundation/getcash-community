@@ -34,7 +34,7 @@ describe("simulateMeldPayment", () => {
 
     store.simulateMeldPayment();
     await vi.advanceTimersByTimeAsync(0);
-    // The buyer has left the widget: the journey takes over from the iframe at once.
+    // The buyer has left the provider's page: the journey takes over at once.
     expect(requests.meldSubmitted).toBe(true);
     expect(requests.meldHandedOff).toBe(true);
     expect(requests.meldStage).toBe("receiving");

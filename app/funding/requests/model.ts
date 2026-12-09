@@ -387,6 +387,8 @@ export interface TopUpRecord {
    *  concluded journey names it, and a refund is theirs to trace. */
   meldServiceProvider?: string;
   meldSubmittedAt?: number;
+  /** When the provider sent the buyer back from its page. Says nothing about a payment. */
+  meldReturnedAt?: number;
   /** Demo only: when Skip was pressed, so a re-open never offers Skip again for this request. */
   depositSkippedAt?: number;
   depositAddress?: string;
@@ -513,12 +515,13 @@ export function withdrawalRouteOf(sourceId: string | undefined): "crypto" | "car
 }
 
 /** The worker's steps between the payment and the arrival on Asset Hub. */
-export type SendingStep = Exclude<WithdrawStep, "await-cash" | "done">;
+export type SendingStep = Exclude<WithdrawStep, "await-cash" | "done"> | "deliver";
 export const SENDING_STEP_ORDER = {
   swap: 0,
   convert: 1,
   "await-arrival": 2,
   redeem: 3,
+  deliver: 4,
 } satisfies Record<SendingStep, number>;
 export const isSendingStep = (step: string): step is SendingStep =>
   Object.hasOwn(SENDING_STEP_ORDER, step);
@@ -706,6 +709,8 @@ export interface MeldSale {
   /** The adapter's last word on the sale, and the provider's own. */
   status?: string;
   providerStatus?: string;
+  /** When the provider sent the seller back from its page. */
+  returnedAt?: number;
 }
 
 /** One read of a sale as the adapter reports it. */
@@ -716,6 +721,8 @@ export interface MeldSaleReading {
   /** The provider named another address, or restated the amount or asset, after the deposit it
    *  disclosed. */
   depositConflictAt?: number;
+  /** When the provider sent the seller back to the adapter's return page. */
+  buyerReturnedAt?: number;
 }
 
 /** What the store extracts from one withdrawal job in the worker's blob. */
@@ -723,8 +730,8 @@ export interface WithdrawJobView {
   phase: string;
   /** The whole job: the funds reached the destination, or the provider delivered. */
   done: boolean;
-  /** The message leg: the funds are on Asset Hub, on the destination or on the key for a
-   *  provider. */
+  /** The message leg: the funds are on Asset Hub, on the destination or on the key that pays on
+   *  from it. */
   landed: boolean;
   failure?: string;
   lastError?: string;
@@ -741,7 +748,8 @@ export interface WithdrawJobView {
    *  chose it from a hold. */
   exit?: "psm" | "pool";
   /** What the destination received, base units of the landing asset, read when the arrival was
-   *  seen: what a direct withdrawal's user got. Null until then. */
+   *  seen or, where the key pays the destination, what its transfer sent: what a direct
+   *  withdrawal's user got. Null until then. */
   received?: string | null;
   txs?: {
     call: "swap" | "withdraw" | "redeem" | "pool-exit" | "pay";
@@ -868,6 +876,8 @@ export type Observation =
       provider: "meld";
       result: SwapStatusResult;
       delayed?: boolean;
+      /** When the provider sent the buyer back to the adapter's return page. */
+      buyerReturnedAt?: number;
     }
   | { source: "provider"; at: number; provider: "meld"; unreachable: true }
   | { source: "provider"; at: number; provider: "meld"; gone: true; message: string }
@@ -1099,7 +1109,7 @@ export const railSawPayment = (record: Pick<TopUpRecord, "rail">): boolean =>
   record.rail.stage === "delivered";
 
 /** The buyer has paid: the rail reports the deposit at or past `received`, or the buyer finished
- *  the provider's widget. Such a request never expires, however long the funds take to land. */
+ *  on the provider's page. Such a request never expires, however long the funds take to land. */
 export const buyerPaid = (record: Pick<TopUpRecord, "rail" | "meldSubmittedAt">): boolean =>
   railSawPayment(record) || record.meldSubmittedAt !== undefined;
 

@@ -2,11 +2,12 @@
 // returns the same object when nothing changes.
 //
 // Forward moves are money and the worker: CASH seen on the key, by anyone, completes the payment
-// leg; the worker's steps carry the conversion; the worker's landing hands over to the rail, or
-// completes the request when the destination is Asset Hub itself; the provider's word, read by
-// the worker, carries the rail leg to sent. Side exits are the host's refusal of the payment, the
-// clock on an unpaid request, the worker's failures, the provider's failures, and the user's
-// cancel while nothing was paid. Money resurrects any side exit left from the payment leg.
+// leg; the worker's steps carry the conversion; the worker's landing hands over to the rail, and
+// its done completes the request when the destination is Asset Hub itself; the provider's word,
+// read by the worker, carries the rail leg to sent. Side exits are the host's refusal of the
+// payment, the clock on an unpaid request, the worker's failures, the provider's failures, and
+// the user's cancel while nothing was paid. Money resurrects any side exit left from the payment
+// leg.
 //
 // A fiat sale has one step before all of that: the page reads the provider's order until the
 // purse is asked. The deposit address it names, checked against the amount and asset the sale
@@ -263,8 +264,11 @@ function applyWorker(
     next = { ...next, residue: job.residue };
   }
   if (job.fundsSeenAt !== null) next = paidSeen(next, job.fundsSeenAt, "worker");
-  // The message leg is done: the PAS reached Asset Hub. Only a record short of the rail leg moves.
-  if ((job.landed || job.done) && withdrawalRankOf(next) < 3) next = arrived(next, at);
+  // The message leg is done: the PAS reached Asset Hub. Only a record short of the rail leg
+  // moves, and one whose destination is Asset Hub itself only once its job is done: the key may
+  // still have to send the funds on.
+  const reached = next.rail.provider === "direct" ? job.done : job.landed || job.done;
+  if (reached && withdrawalRankOf(next) < 3) next = arrived(next, at);
   if (job.rail !== undefined) next = railRead(next, job.rail, at);
   const rank = withdrawalRankOf(next);
   if (job.phase === "failed") {
@@ -392,7 +396,14 @@ function applySale(record: WithdrawalRecord, observation: SaleObservation): With
   if (sale === undefined || record.rail.provider !== "meld") return record;
   const { at, sale: reading } = observation;
   const status = { status: reading.status, providerStatus: reading.providerStatus };
-  const unchanged = sale.status === status.status && sale.providerStatus === status.providerStatus;
+  // The adapter's clock, never later than this device's.
+  const returnedAt =
+    sale.returnedAt ??
+    (reading.buyerReturnedAt === undefined ? undefined : Math.min(reading.buyerReturnedAt, at));
+  const unchanged =
+    sale.status === status.status &&
+    sale.providerStatus === status.providerStatus &&
+    sale.returnedAt === returnedAt;
   const next: WithdrawalRecord = unchanged
     ? record
     : {
@@ -403,6 +414,7 @@ function applySale(record: WithdrawalRecord, observation: SaleObservation): With
           ...(reading.providerStatus === undefined
             ? {}
             : { providerStatus: reading.providerStatus }),
+          ...(returnedAt === undefined ? {} : { returnedAt }),
         },
       };
   if (!saleBeforePurse(next)) return next;
