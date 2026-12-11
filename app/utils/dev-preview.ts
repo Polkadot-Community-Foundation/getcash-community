@@ -297,6 +297,10 @@ interface PreviewRequest {
 interface PreviewRecordOptions {
   sourceId: SourceId;
   tradeN: number;
+  /** The request's round, which makes it a found deposit. */
+  round?: number;
+  /** A found deposit that asks first. */
+  asksFirst?: true;
   /** CASH asked for. */
   amountHuman: string;
   startedAt: number;
@@ -317,7 +321,11 @@ interface PreviewRecordOptions {
 /** A request awaiting its deposit, as `persistActiveFlow` writes it. */
 function previewRecord(opts: PreviewRecordOptions, now: number): TopUpRecord {
   const { sourceId, startedAt } = opts;
-  const ref: RequestRef = { sourceId, tradeN: opts.tradeN };
+  const ref: RequestRef = {
+    sourceId,
+    tradeN: opts.tradeN,
+    ...(opts.round === undefined ? {} : { round: opts.round }),
+  };
   const expiresAt = opts.deposit?.expiresAt ?? 0;
   const display = DISPLAY[sourceId];
   return {
@@ -373,6 +381,7 @@ function previewRecord(opts: PreviewRecordOptions, now: number): TopUpRecord {
       expiresAt > 0
         ? { depositExpiresAt: expiresAt, source: "rail" }
         : { depositExpiresAt: startedAt + DEFAULT_DEPOSIT_WINDOW_MS, source: "route" },
+    ...(opts.asksFirst ? { asksFirst: true } : {}),
     status: { kind: "awaiting-deposit" },
     rail: {
       provider: railProviderOf(sourceId),
@@ -917,6 +926,8 @@ interface RunningTopUp {
    */
   delayed?: boolean;
   startedMinutesAgo?: number;
+  /** The request's round, which makes it a found deposit. */
+  round?: number;
 }
 
 /**
@@ -944,6 +955,7 @@ async function seedRunningTopUps(
       foreground: false,
       amountHuman: row.amount,
       startedMinutesAgo: row.startedMinutesAgo ?? 12,
+      ...(row.round === undefined ? {} : { round: row.round }),
       ...(quote === undefined ? {} : { quote }),
       ...(route === "crypto"
         ? {}
@@ -1194,6 +1206,7 @@ function base(session: Session, flow: Flow) {
   flow.previewDrillIn = null;
   flow.previewMismatch = null;
   flow.previewPurse = null;
+  flow.previewHeldDeposit = null;
   session.supportedCountries = null;
   session.corridorByCountry = null;
   session.meldCorridor = null;
@@ -1394,6 +1407,33 @@ async function pipeline(
   const r = await previewRequest(s, { sourceId: CRYPTO_SOURCE_ID, index });
   await r.observe(worker(r, 0, phase));
   return r;
+}
+
+/** A found deposit of 2,000 USDC that asks first: asked at its fair value, and held on the pool's
+ *  price by the worker since it took it. */
+async function largeFoundDeposit(s: Session, f: Flow, index: number, foreground = true) {
+  polkadotDeposit(s, f, "USDC", "2000");
+  s.setAmount("1989.58");
+  const r = await previewRequest(s, {
+    sourceId: "usdc-assethub",
+    index,
+    round: 1,
+    asksFirst: true,
+    foreground,
+  });
+  const at = r.at(0);
+  await r.observe({
+    source: "worker",
+    at,
+    job: {
+      phase: "await-native",
+      done: false,
+      fundsSeenAt: at,
+      priceWaitSince: at,
+      lastTickAt: at,
+      claim: null,
+    },
+  });
 }
 
 /** The least of each token the staged worker priced. */
@@ -1598,6 +1638,21 @@ export const SCENES: Scene[] = [
     apply: topUpList({
       running: [{ sourceId: CRYPTO_SOURCE_ID, amount: "50", stage: "adding" }],
     }),
+  },
+  {
+    // Money found on a finished top-up's account, converting by itself: the card names it.
+    name: "top-up / list: found deposit",
+    apply: topUpList({
+      running: [{ sourceId: CRYPTO_SOURCE_ID, amount: "50", stage: "converting", round: 1 }],
+    }),
+  },
+  {
+    // Found money too large for the market: its card waits for the buyer.
+    name: "top-up / list: found deposit, waiting",
+    apply: async (s, f, i) => {
+      await largeFoundDeposit(s, f, i, false);
+      previewTopUpScene.value = {};
+    },
   },
   {
     // The amber line: the card rail has the payment but its crypto delivery is retrying, which is
@@ -2277,6 +2332,14 @@ export const SCENES: Scene[] = [
     name: "top-up / crypto / journey: transfer dropped, asked again",
     apply: async (s, f, i) => {
       await depositDropped(s, f, i, 11);
+    },
+  },
+  {
+    // That found deposit opened: what it buys now, and the two ways on.
+    name: "top-up / crypto / journey: found deposit, waiting",
+    apply: async (s, f, i) => {
+      await largeFoundDeposit(s, f, i);
+      f.previewHeldDeposit = { amount: "2000", symbol: "USDC", buys: 1_901_000_000n };
     },
   },
   {

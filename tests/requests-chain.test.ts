@@ -4,7 +4,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createPinia, setActivePinia } from "pinia";
 import { nextTick } from "vue";
-import type { FlowState } from "@getsome/core";
+import { TOKENS, type FlowState } from "@getsome/core";
 import { migrateRecord } from "../app/funding/requests/migrate";
 import {
   DEPOSIT_WATCH_RETRY_MAX_MS,
@@ -19,6 +19,7 @@ import {
 } from "../app/funding/requests/model";
 import {
   createMemoryKeyedStorage,
+  FOUND_CHECK_KEY,
   PROBED_KEY,
   REQUEST_INDEX_KEY,
   requestKey,
@@ -35,12 +36,14 @@ import {
   requestRefOf,
   type RequestRef,
 } from "../app/utils/request-index";
+import type { AccountOnAh } from "../lib/coinage-live";
 import { evictChains } from "../lib/host-chain";
 import {
   awaitingDepositCryptoRecord,
   cancelledCryptoRecord,
   FIXTURE_NOW,
   fixtureWorkerJobs,
+  settledCardRecord,
   type WorkerJobRecord,
 } from "./fixtures/requests";
 
@@ -72,6 +75,23 @@ const { chain, worker, manager, lostRequestHandoff, log } = vi.hoisted(() => {
     counters: new Map<string, number>(),
     slots: new Map<string, FlowState>(),
     address: addressOf,
+    /** What an account's record answers, by address. Absent means closed. */
+    accounts: new Map<string, AccountOnAh>(),
+    /** The pallet-assets holdings, keyed `<assetId>:<address>`. Absent means none. */
+    holdings: new Map<string, bigint>(),
+    /** Every batched read, in order, as the keys it asked for. */
+    batches: [] as string[][],
+    /** Every batched read throws this, until the test clears it. */
+    batchError: null as Error | null,
+    /** Every pricing of a holding throws this, until the test clears it. */
+    valueError: null as Error | null,
+    /** The accounts whose holdings cannot be priced. */
+    unvalued: new Set<string>(),
+    /** What the pool gives for a holding's whole amount, in hundredths of it; all of it when
+     *  absent. */
+    wholePct: null as bigint | null,
+    /** Another direct token every burner read finds beside its own. */
+    stray: null as { asset: string; amount: bigint } | null,
   };
   /** Burner subscriptions and chain-client evictions, all or Asset Hub's alone, in order. */
   const log: ("subscribe" | "evict" | "evict asset-hub")[] = [];
@@ -146,6 +166,11 @@ vi.mock("../lib/coinage-live", () => ({
       watcher.unsubscribed = true;
     };
   },
+  readDirectTradeBurner: async (sourceId: string, tradeN: number) => {
+    const answer = chain.burners.get(`${sourceId}:${tradeN}`);
+    if (answer instanceof Error) throw answer;
+    return { held: answer?.free ?? 0n, stray: chain.stray };
+  },
   burnerAddressFor: async (sourceId: string, tradeN: number) =>
     chain.address(`${sourceId}:${tradeN}`),
   readHostedTradeCounter: async (sourceId: string) => chain.counters.get(sourceId) ?? 1,
@@ -154,8 +179,33 @@ vi.mock("../lib/coinage-live", () => ({
     return { address: chain.address(key), slot: chain.slots.get(key) ?? null };
   },
   lostRequestHandoff,
+  readAccountsOnAh: async (addresses: readonly string[]) => {
+    chain.batches.push([...addresses]);
+    if (chain.batchError !== null) throw chain.batchError;
+    return addresses.map(
+      (address) => chain.accounts.get(address) ?? { free: 0n, sufficients: 0, consumers: 0 },
+    );
+  },
+  readAssetBalancesOnAh: async (holdings: readonly { assetId: number; address: string }[]) => {
+    const keys = holdings.map(({ assetId, address }) => `${assetId}:${address}`);
+    if (keys.length > 0) chain.batches.push(keys);
+    if (chain.batchError !== null) throw chain.batchError;
+    return keys.map((key) => chain.holdings.get(key) ?? 0n);
+  },
   ensureChainSubmitGrant: async () => {},
   chooseHostedRoute: async () => ({ tier: "pool" }),
+  quoteHeldDeposit: async (_deposit: unknown, amount: bigint, address: string) => {
+    if (chain.valueError !== null) throw chain.valueError;
+    if (chain.unvalued.has(address)) throw new Error("people unreachable");
+    return {
+      route: { tier: "pool" },
+      value: { receive: amount, remoteFeeBuffer: 0n, keepNativeForFees: 0n },
+    };
+  },
+  quotePoolOut: async (_route: unknown, amounts: readonly bigint[]) =>
+    amounts.length === 2 && chain.wholePct !== null
+      ? [(amounts[0]! * chain.wholePct) / 100n, amounts[1]!]
+      : [...amounts],
   createHostedCoinageWorld: async () => {
     throw new Error("no world is built here");
   },
@@ -308,6 +358,14 @@ describe("requests store: the chain step", () => {
     chain.subscribeError = null;
     chain.counters.clear();
     chain.slots.clear();
+    chain.accounts.clear();
+    chain.holdings.clear();
+    chain.batches.length = 0;
+    chain.batchError = null;
+    chain.valueError = null;
+    chain.unvalued.clear();
+    chain.wholePct = null;
+    chain.stray = null;
     worker.available = true;
     worker.calls.length = 0;
     log.length = 0;
@@ -577,6 +635,395 @@ describe("requests store: the chain step", () => {
         payload: expect.objectContaining({ sessionId: "dot-assethub:2", ...PSM }),
       },
     ]);
+  });
+
+  describe("finished top-ups' accounts", () => {
+    const USDT = TOKENS.USDT.assetHubId;
+    const everyStable = (address: string) =>
+      [TOKENS.DOTUSD, TOKENS.USDT, TOKENS.USDC].map((token) => `${token.assetHubId}:${address}`);
+
+    /** A top-up paid in the native and one paid in USDT, both settled. */
+    async function settleTwo(requests: ReturnType<typeof useRequestsStore>): Promise<void> {
+      const native = { ...settledCardRecord, sourceId: "dot-assethub", depositAddress: "native" };
+      const stable = { ...settledCardRecord, sourceId: "usdt-assethub", depositAddress: "stable" };
+      await requests.create(refOf(native), migrated(native));
+      await requests.create(refOf(stable), {
+        ...migrated(stable),
+        conversion: { tier: "psm", external: "USDT", feeRate: 0 },
+      });
+    }
+
+    it("are read once a day on boot or return: all in one round, the flagged in a second", async () => {
+      const requests = useRequestsStore();
+      let now = FIXTURE_NOW;
+      setRequestsClock(() => now);
+      await settleTwo(requests);
+      // The stable account holds what its top-up left; the native one holds a token it never had.
+      chain.accounts.set("stable", { free: 0n, sufficients: 1, consumers: 0 });
+      chain.holdings.set(`${USDT}:stable`, 12_000n);
+      chain.accounts.set("native", { free: 0n, sufficients: 1, consumers: 0 });
+
+      await requests.reconcile("refresh");
+      expect(chain.batches).toEqual([]);
+
+      await requests.reconcile("boot");
+      expect(chain.batches).toEqual([
+        ["native", "stable"],
+        [`${USDT}:stable`],
+        everyStable("native"),
+      ]);
+      expect(await host.read(FOUND_CHECK_KEY)).toBe(String(FIXTURE_NOW));
+
+      chain.batches.length = 0;
+      now = FIXTURE_NOW + DAY - 1;
+      await requests.reconcile("visible");
+      expect(chain.batches).toEqual([]);
+
+      now = FIXTURE_NOW + DAY;
+      await requests.reconcile("visible");
+      expect(chain.batches).toHaveLength(3);
+      expect(await host.read(FOUND_CHECK_KEY)).toBe(String(now));
+    });
+
+    it("are read again on the next return after a read that failed", async () => {
+      const requests = useRequestsStore();
+      await settleTwo(requests);
+      chain.batchError = new Error("asset hub unreachable");
+
+      await requests.reconcile("boot");
+      expect(await host.read(FOUND_CHECK_KEY)).toBeNull();
+
+      chain.batchError = null;
+      chain.batches.length = 0;
+      await requests.reconcile("visible");
+      expect(chain.batches).toEqual([["native", "stable"], [`${USDT}:stable`]]);
+      expect(await host.read(FOUND_CHECK_KEY)).toBe(String(FIXTURE_NOW));
+    });
+
+    it("are read again on the next return after a holding that could not be valued", async () => {
+      const requests = useRequestsStore();
+      await settleTwo(requests);
+      chain.holdings.set(`${USDT}:stable`, 50_000_000n);
+      chain.valueError = new Error("people unreachable");
+
+      await requests.reconcile("boot");
+      expect(await host.read(FOUND_CHECK_KEY)).toBeNull();
+
+      chain.valueError = null;
+      await requests.reconcile("visible");
+      expect(await host.read(FOUND_CHECK_KEY)).toBe(String(FIXTURE_NOW));
+    });
+
+    const FIRST = requestRefOf("dot-assethub", 1);
+    const FOUND = requestRefOf("dot-assethub", 1, 1);
+    /** The hand-off the native top-up converted with. */
+    const FIRST_HANDOFF: WorkerHandoffPayload = {
+      ...AWAITING_HANDOFF,
+      label: "onramp:eph:dot-assethub:1",
+      burnerAddress: "native",
+      tier: "pool",
+    };
+    /** The hand-off of the found deposit `ref` on that account, registered at `now`. */
+    const foundHandoff = (ref: RequestRef, now: number): WorkerHandoffPayload => ({
+      label: "onramp:eph:dot-assethub:1",
+      burnerAddress: "native",
+      depositExpiresAt: now + DAY,
+      settleAmount: "50000000",
+      underlyingAssetId: AWAITING_HANDOFF.underlyingAssetId,
+      peopleParaId: AWAITING_HANDOFF.peopleParaId,
+      assetHubGenesis: AWAITING_HANDOFF.assetHubGenesis,
+      peopleGenesis: AWAITING_HANDOFF.peopleGenesis,
+      remoteFeeBuffer: "0",
+      keepNativeForFees: "0",
+      tier: "pool",
+      claimIdOffset: ref.round! * 1_000_000,
+    });
+    /** The two settled top-ups, the native one with its hand-off and 50 CASH worth of the native
+     *  sent to its account since. */
+    async function settleWithFind(requests: ReturnType<typeof useRequestsStore>): Promise<void> {
+      await settleTwo(requests);
+      await requests.setHandoff(FIRST, FIRST_HANDOFF);
+      chain.accounts.set("native", { free: 50_000_000n, sufficients: 0, consumers: 0 });
+    }
+    const startFundings = () => worker.calls.filter(({ api }) => api === "startFunding");
+    /** The job the worker keeps for `ref` once handed it. */
+    const takenJob = (ref: RequestRef, now: number): WorkerJobRecord => ({
+      ...AWAITING_JOB,
+      ...foundHandoff(ref, now),
+      sessionId: `dot-assethub:1/${ref.round}`,
+    });
+    /** That job, stopped by its run clock. */
+    const stoppedJob = (ref: RequestRef, now: number): WorkerJobRecord => ({
+      ...takenJob(ref, now),
+      phase: "failed",
+      failure: "timeout",
+      lastError: "the conversion took too long",
+    });
+
+    it("a find that converts becomes a found deposit, its deposit arrived, handed to the worker", async () => {
+      const requests = useRequestsStore();
+      await settleWithFind(requests);
+      const first = requests.get(FIRST);
+
+      await requests.reconcile("boot");
+
+      expect(requests.get(FOUND)).toMatchObject({
+        ref: FOUND,
+        amountHuman: "50",
+        asset: "DOT",
+        route: "crypto",
+        depositAddress: "native",
+        deposit: { address: "native", amount: "50000000", assetSymbol: "DOT" },
+        deadline: { depositExpiresAt: FIXTURE_NOW + DAY, source: "route" },
+        conversion: { tier: "pool" },
+        status: { kind: "deposit-seen", at: FIXTURE_NOW, assurance: "provisional", via: "chain" },
+        observedAt: { "on-burner": FIXTURE_NOW },
+        rail: { provider: "manual" },
+      });
+      expect(requests.get(FOUND)?.handoff).toEqual(foundHandoff(FOUND, FIXTURE_NOW));
+      expect(startFundings()).toEqual([
+        {
+          api: "startFunding",
+          payload: { sessionId: "dot-assethub:1/1", ...foundHandoff(FOUND, FIXTURE_NOW) },
+        },
+      ]);
+      expect(await storedIndex()).toContainEqual(FOUND);
+      expect(JSON.parse((await host.read(requestKey(FOUND)))!)).toMatchObject({ ref: FOUND });
+      // The top-up the account was made for is as it was, and no journey was opened.
+      expect(requests.get(FIRST)).toBe(first);
+      expect(requestCreated).not.toHaveBeenCalled();
+    });
+
+    it("a find on an account the worker still has a job on is left for a later read", async () => {
+      const requests = useRequestsStore();
+      await settleWithFind(requests);
+      await writeJobs({ "dot-assethub:1": { ...AWAITING_JOB, sessionId: "dot-assethub:1" } });
+
+      await requests.reconcile("boot");
+
+      expect(requests.get(FOUND)).toBeUndefined();
+      expect(startFundings()).toEqual([]);
+    });
+
+    /** What the worker is asked for a find the pool gives 97% for: 50 CASH at the rate a
+     *  hundredth of it gets is 51.546391, in whole cents. */
+    const askingHandoff = (ref: RequestRef, now: number): WorkerHandoffPayload => ({
+      ...foundHandoff(ref, now),
+      settleAmount: "51540000",
+    });
+    /** The job of that find, its deposit held on the price since `now`. */
+    const waitingJob = (ref: RequestRef, now: number) =>
+      ({
+        ...takenJob(ref, now),
+        ...askingHandoff(ref, now),
+        priceWaitSince: now,
+      }) as WorkerJobRecord;
+
+    it("a find that would lose too much to its size becomes a found deposit asked its fair value", async () => {
+      const requests = useRequestsStore();
+      await settleWithFind(requests);
+      chain.wholePct = 97n;
+
+      await requests.reconcile("boot");
+
+      expect(requests.get(FOUND)).toMatchObject({
+        amountHuman: "51.54",
+        asksFirst: true,
+        deposit: { amount: "50000000" },
+        status: { kind: "deposit-seen" },
+      });
+      expect(requests.get(FOUND)?.handoff).toEqual(askingHandoff(FOUND, FIXTURE_NOW));
+      expect(startFundings()).toEqual([
+        {
+          api: "startFunding",
+          payload: { sessionId: "dot-assethub:1/1", ...askingHandoff(FOUND, FIXTURE_NOW) },
+        },
+      ]);
+    });
+
+    it("a found deposit the buyer asked back stays, its account unread, until that account is read empty", async () => {
+      const requests = useRequestsStore();
+      let now = FIXTURE_NOW;
+      setRequestsClock(() => now);
+      await settleWithFind(requests);
+      chain.wholePct = 97n;
+      await requests.reconcile("boot");
+      await writeJobs({ "dot-assethub:1/1": waitingJob(FOUND, FIXTURE_NOW) });
+      await requests.reconcile("refresh");
+      // The worker stops the wait for the buyer.
+      await writeJobs({
+        "dot-assethub:1/1": {
+          ...waitingJob(FOUND, FIXTURE_NOW),
+          phase: "failed",
+          failure: "cancelled",
+        },
+      });
+      expect(await requests.stopJob(FOUND)).toBe(true);
+
+      now = FIXTURE_NOW + DAY;
+      chain.batches.length = 0;
+      await requests.reconcile("visible");
+
+      expect(requests.get(FOUND)).toMatchObject({ status: { kind: "failed", recoverable: true } });
+      expect(chain.batches[0]).toEqual(["stable"]);
+      expect(requests.get(requestRefOf("dot-assethub", 1, 2))).toBeUndefined();
+
+      // Trying again reads the account: the buyer moved the money out. The cent an earlier
+      // top-up left there in another token does not count.
+      chain.stray = { asset: "USDT", amount: 12_000n };
+      expect(await requests.retry(FOUND)).toBe(false);
+      expect(requests.get(FOUND)).toMatchObject({
+        status: { kind: "expired" },
+        depositTakenBackAt: now,
+      });
+      await requests.reconcile("refresh");
+      expect(requests.get(FOUND)).toBeUndefined();
+    });
+
+    it("a found deposit left waiting past its deposit window is deleted, and asked again the next day", async () => {
+      const requests = useRequestsStore();
+      let now = FIXTURE_NOW;
+      setRequestsClock(() => now);
+      await settleWithFind(requests);
+      chain.wholePct = 97n;
+      await requests.reconcile("boot");
+      await writeJobs({
+        "dot-assethub:1/1": {
+          ...waitingJob(FOUND, FIXTURE_NOW),
+          phase: "failed",
+          failure: "expired",
+        },
+      });
+
+      now = FIXTURE_NOW + DAY;
+      await requests.reconcile("visible");
+
+      const SECOND = requestRefOf("dot-assethub", 1, 2);
+      expect(requests.get(FOUND)).toBeUndefined();
+      expect(requests.get(SECOND)).toMatchObject({ asksFirst: true, amountHuman: "51.54" });
+      expect(startFundings().at(-1)?.payload).toEqual({
+        sessionId: "dot-assethub:1/2",
+        ...askingHandoff(SECOND, now),
+      });
+    });
+
+    it("a find read again while its found deposit is open becomes nothing more", async () => {
+      const requests = useRequestsStore();
+      await settleWithFind(requests);
+      // The other account's holding cannot be valued, so the day is not stamped.
+      chain.holdings.set(`${USDT}:stable`, 50_000_000n);
+      chain.unvalued.add("stable");
+
+      await requests.reconcile("boot");
+      expect(await host.read(FOUND_CHECK_KEY)).toBeNull();
+      expect(requests.get(FOUND)).toMatchObject({ rev: 0, status: { kind: "deposit-seen" } });
+      await writeJobs({ "dot-assethub:1/1": takenJob(FOUND, FIXTURE_NOW) });
+
+      chain.batches.length = 0;
+      await requests.reconcile("visible");
+
+      // The account with a found deposit open is not read at all.
+      expect(chain.batches[0]).toEqual(["stable"]);
+      expect(requests.get(FOUND)).toMatchObject({ rev: 0, status: { kind: "deposit-seen" } });
+      expect(requests.get(requestRefOf("dot-assethub", 1, 2))).toBeUndefined();
+      expect(startFundings()).toHaveLength(1);
+    });
+
+    it("a later find on the account takes the next round, with claim ids of its own", async () => {
+      const requests = useRequestsStore();
+      let now = FIXTURE_NOW;
+      setRequestsClock(() => now);
+      await settleWithFind(requests);
+      await requests.reconcile("boot");
+      // The worker converts and claims the first found deposit.
+      await writeJobs({
+        "dot-assethub:1/1": {
+          ...stoppedJob(FOUND, FIXTURE_NOW),
+          phase: "done",
+          done: true,
+          claim: { phase: "claimed", amount: "50000000", at: FIXTURE_NOW, attempts: 1 },
+        } as WorkerJobRecord,
+      });
+      await requests.reconcile("refresh");
+      expect(requests.get(FOUND)?.status.kind).toBe("settled");
+
+      now = FIXTURE_NOW + DAY;
+      await requests.reconcile("visible");
+
+      const SECOND = requestRefOf("dot-assethub", 1, 2);
+      expect(requests.get(SECOND)?.handoff).toEqual(foundHandoff(SECOND, now));
+      expect(startFundings().at(-1)?.payload).toMatchObject({
+        sessionId: "dot-assethub:1/2",
+        claimIdOffset: 2_000_000,
+      });
+    });
+
+    it("a found deposit that ended with nothing sent is deleted, and found again under a new round", async () => {
+      const requests = useRequestsStore();
+      let now = FIXTURE_NOW;
+      setRequestsClock(() => now);
+      await settleWithFind(requests);
+      await requests.reconcile("boot");
+      await writeJobs({ "dot-assethub:1/1": stoppedJob(FOUND, FIXTURE_NOW) });
+
+      await requests.reconcile("refresh");
+
+      expect(requests.get(FOUND)).toBeUndefined();
+      expect(await host.read(requestKey(FOUND))).toBeNull();
+      expect(await storedIndex()).not.toContainEqual(FOUND);
+      // Its job stays with the worker, and is not taken for a request the app lost.
+      await requests.reconcile("refresh");
+      expect(requests.get(FOUND)).toBeUndefined();
+
+      now = FIXTURE_NOW + DAY;
+      await requests.reconcile("visible");
+
+      const SECOND = requestRefOf("dot-assethub", 1, 2);
+      expect(requests.get(FOUND)).toBeUndefined();
+      expect(requests.get(SECOND)).toMatchObject({ status: { kind: "deposit-seen" } });
+      expect(startFundings().at(-1)?.payload).toMatchObject({ sessionId: "dot-assethub:1/2" });
+    });
+
+    it("a found deposit that failed after its conversion was sent stays", async () => {
+      const requests = useRequestsStore();
+      await settleWithFind(requests);
+      await requests.reconcile("boot");
+      await writeJobs({
+        "dot-assethub:1/1": {
+          ...stoppedJob(FOUND, FIXTURE_NOW),
+          conversion: { preparedAt: FIXTURE_NOW },
+        } as WorkerJobRecord,
+      });
+
+      await requests.reconcile("refresh");
+      await requests.reconcile("refresh");
+
+      expect(requests.get(FOUND)).toMatchObject({
+        status: { kind: "failed", recoverable: true },
+        conversionPreparedAt: FIXTURE_NOW,
+      });
+      expect(await storedIndex()).toContainEqual(FOUND);
+    });
+
+    it("a found deposit on screen is handed to the worker all the same, and not deleted there", async () => {
+      const requests = useRequestsStore();
+      await settleWithFind(requests);
+      await requests.reconcile("boot");
+      expect(startFundings()).toHaveLength(1);
+
+      // The worker still has no job for it: the hand-off is sent again, on screen as off.
+      requests.setForeground(FOUND);
+      await requests.reconcile("refresh");
+      expect(startFundings()).toHaveLength(2);
+
+      await writeJobs({ "dot-assethub:1/1": stoppedJob(FOUND, FIXTURE_NOW) });
+      await requests.reconcile("refresh");
+      expect(requests.get(FOUND)?.status.kind).toBe("failed");
+
+      requests.leave();
+      await requests.reconcile("refresh");
+      expect(requests.get(FOUND)).toBeUndefined();
+    });
   });
 
   it("the deposit watch reports best and finalized reads, and ends once the deposit is final", async () => {
