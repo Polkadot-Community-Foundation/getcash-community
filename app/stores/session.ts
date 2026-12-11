@@ -28,10 +28,12 @@ import { useProviderPage } from "../composables/useProviderPage";
 import { depositWindowFor } from "../funding/config";
 import { formatFundingAmount } from "../funding/selection";
 import {
+  continuedHandoff,
   conversionRouteOf,
   depositHeldOf,
   effectiveSourceId,
   isDirectDeposit,
+  isFoundDeposit,
   isTopUp,
   railProviderOf,
   routeOf,
@@ -1597,7 +1599,7 @@ export const useSessionStore = defineStore("session", () => {
       undefined,
       "warn",
     );
-    void cancelWorkerJob(workerSessionId(ref.sourceId, ref.tradeN));
+    void cancelWorkerJob(workerSessionId(ref));
     void reconcileBackground(); // drops the row
     return true;
   }
@@ -1685,9 +1687,10 @@ export const useSessionStore = defineStore("session", () => {
     const { ref } = record;
     resuming.value = true;
     setAmount(record.amountHuman);
-    // Restore the pay method from the persisted source id.
-    method.value =
-      record.sourceId === "meld-card"
+    // Restore the pay method from the persisted source id; a found deposit is always crypto.
+    method.value = isFoundDeposit(ref)
+      ? "crypto"
+      : record.sourceId === "meld-card"
         ? "card"
         : record.sourceId === "meld-bank"
           ? "bank"
@@ -1729,6 +1732,12 @@ export const useSessionStore = defineStore("session", () => {
         sourceAsset: record.asset,
         sourceChain: record.chain,
       };
+      // A found deposit runs on its record and its worker job alone. No world is built for it:
+      // the account's flow slot is its first top-up's.
+      if (isFoundDeposit(ref)) {
+        quoted.value = displayQuote;
+        return true;
+      }
 
       /**
        * The browser has no host to derive this request's burner from, so there is no hosted world
@@ -2050,25 +2059,8 @@ export const useSessionStore = defineStore("session", () => {
         mismatch === undefined ? conversionRouteOf(record) : await routeForMismatch(record);
       let value: DepositValue | null = null;
       if (route !== null) {
-        const [{ connectChain, ASSET_HUB, PEOPLE }, funding] = await Promise.all([
-          import("~~/lib/host-chain"),
-          import("@getsome/funding"),
-        ]);
-        try {
-          value = await funding.quoteDepositValue({
-            ahClient: await connectChain(ASSET_HUB),
-            peopleClient: await connectChain(PEOPLE),
-            underlyingAssetId: funding.PASEO_UNDERLYING_ASSET_ID,
-            peopleParaId: funding.PASEO_PEOPLE_PARA_ID,
-            probeAddress: record.deposit!.address,
-            route,
-            deposit: BigInt(amount),
-            slippagePct: funding.directSlippagePct(route),
-          });
-        } catch (e) {
-          // A deposit the pool cannot price is an answer, as one below its fees is.
-          if (!(e instanceof funding.DepositUnpricedError)) throw e;
-        }
+        const { quoteHostedDeposit } = await import("~~/lib/coinage-live");
+        value = await quoteHostedDeposit(route, BigInt(amount), record.deposit!.address);
       }
       if (foregroundOffer.value?.key === key) {
         mismatchPrice.value = { key, at: Date.now(), route, value };
@@ -2122,34 +2114,6 @@ export const useSessionStore = defineStore("session", () => {
     },
   );
 
-  /** The hand-off the worker converts a continued deposit with: the request's own, with the new
-   *  target, the new route, and the figures its gate reads. */
-  function continuedHandoff(
-    handoff: WorkerHandoffPayload,
-    route: ConversionRoute,
-    value: DepositValue,
-  ): WorkerHandoffPayload {
-    const {
-      external: _e,
-      feeRate: _f,
-      quotedDeposit: _q,
-      tier: _t,
-      keepAliveNative: _k,
-      askRoundingNative: _r,
-      ...rest
-    } = handoff;
-    return {
-      ...rest,
-      settleAmount: value.receive.toString(),
-      remoteFeeBuffer: value.remoteFeeBuffer.toString(),
-      keepNativeForFees: value.keepNativeForFees.toString(),
-      ...route,
-      ...(value.quotedDeposit === undefined
-        ? {}
-        : { quotedDeposit: value.quotedDeposit.toString() }),
-    };
-  }
-
   /**
    * Continues the request on screen with the deposit on offer: the worker's job takes the new
    * target and route, then the record does. For a mismatch the deposit watch starts over in the
@@ -2187,7 +2151,7 @@ export const useSessionStore = defineStore("session", () => {
       // The worker's refusal comes back as a thrown error.
       const { getStorageWorkerManager } = await import("~~/lib/worker-rpc");
       await getStorageWorkerManager().call("amendFunding", {
-        sessionId: workerSessionId(record.ref.sourceId, record.ref.tradeN),
+        sessionId: workerSessionId(record.ref),
         ...next,
       });
       const amountHuman = fmtCash(price.value.receive);
@@ -2371,15 +2335,16 @@ export const useSessionStore = defineStore("session", () => {
     mock.value?.handoff.confirmConsent();
   }
   /** Re-drives a recoverably failed request once the store confirms the failure; a request with
-   *  no record retries core alone. */
+   *  no record retries core alone, and a found deposit, which has no core session, its worker
+   *  job alone. */
   function retry() {
     const s = session();
-    if (!s) return;
+    if (!s && (foregroundRef === null || !isFoundDeposit(foregroundRef))) return;
     trackAction("top-up.retry");
     const confirmed =
       foregroundRef === null ? Promise.resolve(true) : requests.retry(foregroundRef);
     void confirmed.then((ok) => {
-      if (!ok) return;
+      if (!ok || !s) return;
       return s
         .retry()
         .then(() => devLog("coinage", `retry() resolved, phase now ${s.getState().phase}`))
