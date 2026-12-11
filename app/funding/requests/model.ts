@@ -14,6 +14,7 @@ import {
   DIRECT_SLIPPAGE_PCT,
   recordedRoute,
   type ConversionRoute,
+  type DepositValue,
   type FundingStep,
   type RecoveryToken,
   type Stable,
@@ -213,10 +214,6 @@ export interface WorkerHandoffPayload {
    *  `keepAliveNative`. Absent when nothing was added, as on a payload from before it was
    *  recorded. */
   askRoundingNative?: string;
-  /** A direct deposit only: the worker claims exactly `settleAmount` when the CASH that lands is
-   *  less than two cents over it, and every whole cent otherwise. Absent on any other top-up and
-   *  on a payload from before it was recorded, whose claims take every whole cent. */
-  exactClaim?: true;
   /** The conversion tier decided at quote time and frozen here; the worker consumes it and never
    *  re-decides. A payload from before tiers were recorded is a pool one. */
   tier: ConversionRoute["tier"];
@@ -229,6 +226,35 @@ export interface WorkerHandoffPayload {
    *  worker's gate checks for this rather than re-pricing the fees, which would move the bar under
    *  a deposit already sized against it. Absent on a payload from before it was recorded. */
   quotedDeposit?: string;
+  /** A found deposit only: where the worker starts counting its claim attempts, so that none
+   *  takes an id an earlier top-up on the same account claimed under. */
+  claimIdOffset?: number;
+}
+
+/** The hand-off the worker converts a continued deposit with: the request's own, with the new
+ *  target, the new route, and the figures its gate reads. */
+export function continuedHandoff(
+  handoff: WorkerHandoffPayload,
+  route: ConversionRoute,
+  value: DepositValue,
+): WorkerHandoffPayload {
+  const {
+    external: _e,
+    feeRate: _f,
+    quotedDeposit: _q,
+    tier: _t,
+    keepAliveNative: _k,
+    askRoundingNative: _r,
+    ...rest
+  } = handoff;
+  return {
+    ...rest,
+    settleAmount: value.receive.toString(),
+    remoteFeeBuffer: value.remoteFeeBuffer.toString(),
+    keepNativeForFees: value.keepNativeForFees.toString(),
+    ...route,
+    ...(value.quotedDeposit === undefined ? {} : { quotedDeposit: value.quotedDeposit.toString() }),
+  };
 }
 
 /** A fact the top-up timeline measures time from that has no time of its own on the record: a
@@ -419,6 +445,10 @@ export interface TopUpRecord {
    *  less of the picked token or some of another. The request stays on its deposit while this is
    *  set, and the buyer chooses to continue with what arrived or to take it back. */
   depositMismatch?: DepositMismatchState;
+  /** A found deposit only: it is asked for more than the pool gives a deposit of its size, so
+   *  its worker holds it on the price from the start, for the buyer to decide. Dropped once the
+   *  buyer continues with what it buys. */
+  asksFirst?: true;
   /** When the host first reported the claim in a block with the full amount, before finality.
    *  Set once and never cleared; the screens show a `claiming` record done from here. */
   creditedAt?: number;
@@ -953,9 +983,13 @@ export const burnerAddressOf = (
 ): string | null =>
   record.handoff?.burnerAddress ?? record.deposit?.address ?? record.depositAddress ?? null;
 
-/** A top-up the buyer pays by sending a Polkadot token straight to its account. */
+/** A top-up made of money found on a finished top-up's account: the one with a round. */
+export const isFoundDeposit = (ref: RequestRef): boolean => ref.round !== undefined;
+
+/** A top-up paid by a Polkadot token sent straight to its account: one the buyer starts that
+ *  way, and every found deposit, whatever its account was first paid with. */
 export const isDirectDeposit = (record: Pick<TopUpRecord, "ref">): boolean =>
-  isDirectSourceId(effectiveSourceId(record.ref));
+  isFoundDeposit(record.ref) || isDirectSourceId(effectiveSourceId(record.ref));
 
 /**
  * The balance at which a direct deposit counts as arrived: the figure the worker converts at, not

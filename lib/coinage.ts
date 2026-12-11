@@ -63,6 +63,7 @@ import {
   type Harness,
 } from "@getsome/testing";
 import type { WorkerHandoffPayload } from "../app/funding/requests/model";
+import { roundSuffix, type RequestRef } from "../app/utils/request-index";
 import { devLog } from "./log";
 
 const PURSE_BALANCE_TIMEOUT_MS = 10_000;
@@ -567,12 +568,6 @@ function askRounding(
   return added === 0n ? {} : { askRoundingNative: added.toString() };
 }
 
-/** The mark a direct deposit's hand-off carries, which holds its claim to the target (see
- *  `WorkerHandoffPayload.exactClaim`). Nothing for any other top-up. */
-export function exactClaimOf(sourceId: string): Pick<WorkerHandoffPayload, "exactClaim"> {
-  return isManualSourceId(sourceId) ? { exactClaim: true } : {};
-}
-
 export interface CoinageSessionArgs {
   /** Settle amount in CASH base units (6 decimals). */
   amount: bigint;
@@ -738,7 +733,6 @@ export async function createMockCoinageSession(
     ...(args.nativeBudget === undefined
       ? {}
       : askRounding(args.sourceId, route, args.nativeBudget)),
-    ...exactClaimOf(args.sourceId),
     ...route,
   }));
   return {
@@ -817,8 +811,8 @@ export type ParityDeriveEntropy = (
 export const DEFAULT_SOURCE_ID = "dot-assethub" as const;
 
 /** The id a funding session is handed to the worker under, and the key of the worker's job. */
-export function workerSessionId(sourceId: string | undefined, tradeN: number): string {
-  return `${sourceId ?? DEFAULT_SOURCE_ID}:${tradeN}`;
+export function workerSessionId(ref: RequestRef): string {
+  return `${ref.sourceId ?? DEFAULT_SOURCE_ID}:${ref.tradeN}${roundSuffix(ref)}`;
 }
 
 /** Storage key for the worker's jobs in the shared product storage. */
@@ -1127,6 +1121,7 @@ export async function createCoinageSession(
 
   // Set on dispose: ends the worker poll and the settle wait for this session.
   const stop = { aborted: false };
+  const sessionId = workerSessionId({ sourceId: args.sourceId, tradeN });
 
   const session = createPayment({
     // The burner is its own recipient; core uses this only to key the flow slot and the claim
@@ -1137,8 +1132,7 @@ export async function createCoinageSession(
       onProgress: args.onClaimProgress,
       burnerAddress: burnerKey.address,
       // Same session id the hand-off uses.
-      readWorkerClaim: () =>
-        readWorkerClaim(args.hostLocalStorage, workerSessionId(args.sourceId, tradeN)),
+      readWorkerClaim: () => readWorkerClaim(args.hostLocalStorage, sessionId),
       stop,
     }),
     deriveKey,
@@ -1192,7 +1186,6 @@ export async function createCoinageSession(
       // The same live estimates that sized the deposit.
       ...handoffFees(sizing),
       ...askRounding(args.sourceId, args.route, budget),
-      ...exactClaimOf(args.sourceId),
       // The worker consumes the recorded tier and never re-decides.
       ...args.route,
     };
@@ -1207,7 +1200,7 @@ export async function createCoinageSession(
         // reads the job back.
         await runFundingViaWorker({
           worker: args.worker,
-          sessionId: workerSessionId(args.sourceId, tradeN),
+          sessionId,
           handoff: { ...(await handoffPayload()) },
           stop,
           hooks,
