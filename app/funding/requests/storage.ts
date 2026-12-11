@@ -4,11 +4,12 @@
 
 import type { HostLocalStorage } from "@parity/product-sdk-host";
 import { isHosted } from "~~/lib/host-account";
-import type { RequestRef } from "../../utils/request-index";
+import { roundSuffix, type RequestRef } from "../../utils/request-index";
 
 /** Storage key for the index of open request numbers. */
 export const REQUEST_INDEX_KEY = "getsome:requests";
-/** Storage key for the worker's funding jobs, keyed `${sourceId}:${tradeN}`. */
+/** Storage key for the worker's funding jobs, keyed `${sourceId}:${tradeN}`, then the round's
+ *  suffix. */
 export const WORKER_JOBS_KEY = "getsome.funding.jobs";
 /** Storage key for the worker's withdrawal jobs, keyed the same way. */
 export const WITHDRAW_JOBS_KEY = "getsome.withdraw.jobs";
@@ -16,9 +17,12 @@ export const WITHDRAW_JOBS_KEY = "getsome.withdraw.jobs";
 export const MIRROR_KEY = "getsome:mirror:v2";
 /** Storage key for the trade numbers whose burners were probed and found empty. */
 export const PROBED_KEY = "getsome:probed";
-/** A record's storage key. Source-qualified when the ref carries a source id, bare otherwise. */
+/** Storage key for when the finished top-ups' accounts were last read. */
+export const FOUND_CHECK_KEY = "getsome:found-check";
+/** A record's storage key. Source-qualified when the ref carries a source id, bare otherwise;
+ *  then the round's suffix. */
 export const requestKey = (ref: RequestRef) =>
-  ref.sourceId ? `getsome:request:${ref.sourceId}:${ref.tradeN}` : `getsome:request:${ref.tradeN}`;
+  `getsome:request:${ref.sourceId ? `${ref.sourceId}:` : ""}${ref.tradeN}${roundSuffix(ref)}`;
 
 export interface KeyedStorage {
   /** The stored string, or null when the key is absent. */

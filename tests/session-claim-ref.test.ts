@@ -118,4 +118,29 @@ describe("a world's claim progress", () => {
     expect(requests.get(first)?.claimed).toBe("102000000");
     expect(requests.get(second)?.claimed).toBeUndefined();
   });
+
+  it("a found deposit opens from its record, with no world on its account and its first top-up untouched", async () => {
+    const first = refOf(fundedCryptoRecord);
+    const found = { ...first, round: 1 };
+    const storage = createMemoryKeyedStorage();
+    setRecordStorage(storage);
+    await storage.write(requestKey(first), JSON.stringify(fundedCryptoRecord));
+    await storage.write(requestKey(found), JSON.stringify(fundedCryptoRecord));
+    await storage.write(REQUEST_INDEX_KEY, serializeRequestIndex([first, found]));
+    const session = useSessionStore();
+    const requests = useRequestsStore();
+    await requests.reconcile("refresh");
+    const before = requests.get(first);
+
+    expect(await session.openRequest(found)).toBe(true);
+    await settle(() => !requests.reconcilingNow);
+
+    expect(requests.foregroundRecord?.ref).toEqual(found);
+    expect(session.method).toBe("crypto");
+    // No world was built on the account, so nothing read or resumed its flow slot.
+    expect(progress.size).toBe(0);
+    expect(session.live).toBeNull();
+    expect(session.cancelReady).toBe(false);
+    expect(requests.get(first)).toEqual(before);
+  });
 });
